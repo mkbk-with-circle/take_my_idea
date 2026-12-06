@@ -1,0 +1,29 @@
+[Unit]
+Description=Thought Todo private inbox
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+WorkingDirectory=/opt/thought-todo/server
+StateDirectory=thought-todo
+StateDirectoryMode=0700
+Environment=TODO_DB=/var/lib/thought-todo/todo.sqlite3
+Environment=PYTHONDONTWRITEBYTECODE=1
+EnvironmentFile=/etc/thought-todo.env
+ExecStart=/usr/bin/python3 /opt/thought-todo/server/main.py
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
