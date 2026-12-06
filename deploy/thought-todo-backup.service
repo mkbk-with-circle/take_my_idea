@@ -1,0 +1,19 @@
+[Unit]
+Description=Thought Todo verified SQLite online backup
+After=local-fs.target
+
+[Service]
+Type=oneshot
+UMask=0077
+Environment=TODO_DB=/var/lib/thought-todo/todo.sqlite3
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStartPre=/usr/bin/install -d -m 0700 /var/backups/thought-todo
+ExecStart=/bin/sh -eu -c '/usr/bin/python3 /opt/thought-todo/server/main.py --backup "/var/backups/thought-todo/todo-$(date +%%Y%%m%%d-%%H%%M%%S).sqlite3"'
+ExecStartPost=/usr/bin/find /var/backups/thought-todo -maxdepth 1 -type f -name 'todo-*.sqlite3' -mtime +30 -delete
+ExecStartPost=/usr/bin/find /var/backups/thought-todo -maxdepth 1 -type f -name 'pre-deploy-*.sqlite3' -mtime +30 -delete
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes

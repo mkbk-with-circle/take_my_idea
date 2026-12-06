@@ -41,9 +41,14 @@ thought-todo/
 │       └── VoiceFiles.java          # 转写文本分页读取与导出工具
 ├── deploy/
 │   ├── thought-todo.service         # systemd 服务单元（DynamicUser + 严格沙箱）
+│   ├── thought-todo-backup.service  # SQLite 在线热备份与 30 天轮转单元
+│   ├── thought-todo-backup.timer    # 每日定时备份触发器
 │   ├── thought-todo.env.example     # 环境变量模板
 │   ├── nginx-todo.conf.example      # 仅反代 /api/ 的独立 HTTPS 虚拟主机模板
 │   └── Caddyfile.example            # Caddy 模板
+├── scripts/
+│   ├── deploy-server.sh             # 一键测试、远端备份、同步部署与健康检查
+│   └── ops.sh                       # 线上巡检、日志查看、备份拉取与一键出包
 └── other/                     # 已签名 APK 与历史归档
 ```
 
@@ -127,3 +132,27 @@ python3 test_flow.py
   sudo env TODO_DB=/var/lib/thought-todo/todo.sqlite3 \
     /usr/bin/python3 /opt/thought-todo/server/main.py --backup /root/backups/todo-$(date +%Y%m%d).sqlite3
   ```
+
+## 日常维护与发布脚本
+
+为避免手工修改服务器造成本地与线上漂移，日常迭代统一通过 `scripts/` 下的两个零依赖脚本完成（默认连接 SSH 别名 `myserver`，可在已忽略的 `private/ops.env` 中覆盖 `TODO_SSH_HOST` 等变量）：
+
+```bash
+# 1. 部署服务端（自动跑单测 -> 校验 server/ 已提交 -> 远端先热备 -> rsync 同步 -> 重启并校验 /healthz）
+scripts/deploy-server.sh
+scripts/deploy-server.sh --dry-run          # 仅跑测试并预览同步差异
+
+# 2. 日常巡检、日志与备份
+scripts/ops.sh status                       # 查看服务状态、/healthz、条目/失败统计、最近备份、磁盘与证书有效期
+scripts/ops.sh logs 80                      # 查看最近 80 行服务日志（-f 实时跟踪）
+scripts/ops.sh install-backup               # 一次性安装并启用每日 04:15 自动备份与 30 天轮转
+scripts/ops.sh pull-backup                  # 触发远端热备并拉回本地 private/backups/ 校验留存
+
+# 3. 构建并覆盖安装签名 APK（自动读取 AndroidManifest.xml 版本号与本地签名）
+scripts/ops.sh apk                          # 构建到 other/thought-todo-v<version>.apk
+scripts/ops.sh apk --install                # 构建并直接 adb install -r 安装到已连手机
+```
+
+> **维护约定**：
+> 1. **先发服务端、后装新 APK**：服务端 API 与 SQLite 自动迁移始终保持对旧版 APK 向后兼容。
+> 2. **妥善备份非入库资产**：`android/.signing/`（签名密钥丢失后无法覆盖安装）、`android/src/AppConfig.java`、`/etc/thought-todo.env` 需在密码管理器中留存备份；编译出的 `.apk` 内含 `TODO_API_KEY`，等同密钥，请勿公开分发。
