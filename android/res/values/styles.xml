@@ -1,0 +1,7 @@
+<resources>
+    <style name="ThoughtTodoTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:colorAccent">#1C1B1A</item>
+        <item name="android:windowBackground">#FAF8F5</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+</resources>

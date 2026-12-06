@@ -1,0 +1,318 @@
+package net.thoughttodo.app;
+
+import android.content.ContentValues;
+import android.content.Context;
+import android.database.Cursor;
+import android.database.sqlite.SQLiteDatabase;
+import android.database.sqlite.SQLiteOpenHelper;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.util.ArrayList;
+import java.util.List;
+
+final class LocalTodoStore extends SQLiteOpenHelper {
+    private static final String DB_NAME = "thought_todo_local.db";
+    private static final int DB_VERSION = 1;
+
+    static final class TodoItem {
+        final long id;
+        final String kind;
+        final String title;
+        final String details;
+        final boolean resolved;
+        final double receivedAt;
+        final double updatedAt;
+        final long revision;
+        final int sourceCount;
+
+        TodoItem(long id, String kind, String title, String details, boolean resolved,
+                 double receivedAt, double updatedAt, long revision, int sourceCount) {
+            this.id = id;
+            this.kind = kind;
+            this.title = title;
+            this.details = details;
+            this.resolved = resolved;
+            this.receivedAt = receivedAt;
+            this.updatedAt = updatedAt;
+            this.revision = revision;
+            this.sourceCount = sourceCount;
+        }
+    }
+
+    static final class PendingCapture {
+        final long id;
+        final String text;
+        final double receivedAt;
+        final String state;
+        final String error;
+
+        PendingCapture(long id, String text, double receivedAt, String state, String error) {
+            this.id = id;
+            this.text = text;
+            this.receivedAt = receivedAt;
+            this.state = state;
+            this.error = error;
+        }
+    }
+
+    static final class Counts {
+        final int total;
+        final int open;
+        final int resolved;
+
+        Counts(int total, int open, int resolved) {
+            this.total = total;
+            this.open = open;
+            this.resolved = resolved;
+        }
+    }
+
+    LocalTodoStore(Context context) {
+        super(context.getApplicationContext(), DB_NAME, null, DB_VERSION);
+    }
+
+    @Override
+    public void onCreate(SQLiteDatabase db) {
+        db.execSQL("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+        db.execSQL("CREATE TABLE items ("
+                + "id INTEGER PRIMARY KEY,"
+                + "kind TEXT NOT NULL,"
+                + "title TEXT NOT NULL,"
+                + "details TEXT NOT NULL,"
+                + "resolved INTEGER NOT NULL DEFAULT 0,"
+                + "received_at REAL NOT NULL,"
+                + "updated_at REAL NOT NULL,"
+                + "revision INTEGER NOT NULL DEFAULT 0,"
+                + "source_count INTEGER NOT NULL DEFAULT 1"
+                + ")");
+        db.execSQL("CREATE INDEX idx_items_order ON items(resolved, received_at DESC, id ASC)");
+        db.execSQL("CREATE TABLE pending_captures ("
+                + "id INTEGER PRIMARY KEY,"
+                + "text TEXT NOT NULL,"
+                + "received_at REAL NOT NULL,"
+                + "state TEXT NOT NULL,"
+                + "error TEXT NOT NULL"
+                + ")");
+    }
+
+    @Override
+    public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
+    }
+
+    synchronized long getSyncVersion() {
+        return getLongMeta(getReadableDatabase(), "sync_version", 0L);
+    }
+
+    synchronized long getLastSyncedAt() {
+        return getLongMeta(getReadableDatabase(), "last_synced_at", 0L);
+    }
+
+    synchronized void clearAll() {
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            db.delete("items", null, null);
+            db.delete("pending_captures", null, null);
+            db.delete("meta", null, null);
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    synchronized void applySync(JSONObject payload) throws Exception {
+        long serverVersion = payload.optLong("sync_version", 0L);
+        boolean full = payload.optBoolean("full", false);
+        JSONArray items = payload.optJSONArray("items");
+        JSONArray pending = payload.optJSONArray("pending_captures");
+
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            if (full) {
+                db.delete("items", null, null);
+            }
+            if (items != null) {
+                for (int i = 0; i < items.length(); i++) {
+                    JSONObject row = items.getJSONObject(i);
+                    long id = row.getLong("id");
+                    if (row.optInt("deleted", 0) != 0) {
+                        db.delete("items", "id=?", new String[]{String.valueOf(id)});
+                    } else {
+                        db.insertWithOnConflict("items", null, toItemValues(row), SQLiteDatabase.CONFLICT_REPLACE);
+                    }
+                }
+            }
+            db.delete("pending_captures", null, null);
+            if (pending != null) {
+                for (int i = 0; i < pending.length(); i++) {
+                    JSONObject cap = pending.getJSONObject(i);
+                    ContentValues values = new ContentValues();
+                    values.put("id", cap.getLong("id"));
+                    values.put("text", cap.optString("text", ""));
+                    values.put("received_at", cap.optDouble("received_at", 0.0));
+                    values.put("state", cap.optString("state", "queued"));
+                    values.put("error", cap.isNull("error") ? "" : cap.optString("error", ""));
+                    db.insertWithOnConflict("pending_captures", null, values, SQLiteDatabase.CONFLICT_REPLACE);
+                }
+            }
+            setMeta(db, "sync_version", String.valueOf(serverVersion));
+            setMeta(db, "last_synced_at", String.valueOf(System.currentTimeMillis()));
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    synchronized void upsertItem(JSONObject item, long serverVersion) throws Exception {
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            db.insertWithOnConflict("items", null, toItemValues(item), SQLiteDatabase.CONFLICT_REPLACE);
+            long current = getLongMeta(db, "sync_version", 0L);
+            if (serverVersion == current + 1) {
+                setMeta(db, "sync_version", String.valueOf(serverVersion));
+            }
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    synchronized void deleteItem(long itemId, long serverVersion) {
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            db.delete("items", "id=?", new String[]{String.valueOf(itemId)});
+            long current = getLongMeta(db, "sync_version", 0L);
+            if (serverVersion == current + 1) {
+                setMeta(db, "sync_version", String.valueOf(serverVersion));
+            }
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    synchronized Counts counts() {
+        SQLiteDatabase db = getReadableDatabase();
+        try (Cursor c = db.rawQuery(
+                "SELECT count(*), coalesce(sum(CASE WHEN resolved=0 THEN 1 ELSE 0 END),0) FROM items", null)) {
+            if (c.moveToFirst()) {
+                int total = c.getInt(0);
+                int open = c.getInt(1);
+                return new Counts(total, open, total - open);
+            }
+        }
+        return new Counts(0, 0, 0);
+    }
+
+    synchronized List<TodoItem> queryItems(String kindFilter, int resolvedFilter, String queryText) {
+        List<String> where = new ArrayList<>();
+        List<String> args = new ArrayList<>();
+        if (kindFilter != null && !kindFilter.isEmpty()) {
+            where.add("kind=?");
+            args.add(kindFilter);
+        }
+        if (resolvedFilter == 0 || resolvedFilter == 1) {
+            where.add("resolved=?");
+            args.add(String.valueOf(resolvedFilter));
+        }
+        if (queryText != null && !queryText.trim().isEmpty()) {
+            where.add("instr(lower(title || char(10) || details), lower(?)) > 0");
+            args.add(queryText.trim());
+        }
+        String selection = where.isEmpty() ? null : joinAnd(where);
+        String[] selectionArgs = args.isEmpty() ? null : args.toArray(new String[0]);
+
+        List<TodoItem> result = new ArrayList<>();
+        SQLiteDatabase db = getReadableDatabase();
+        try (Cursor c = db.query(
+                "items",
+                new String[]{"id", "kind", "title", "details", "resolved", "received_at", "updated_at", "revision", "source_count"},
+                selection, selectionArgs, null, null,
+                "resolved ASC, received_at DESC, id ASC"
+        )) {
+            while (c.moveToNext()) {
+                result.add(new TodoItem(
+                        c.getLong(0),
+                        c.getString(1),
+                        c.getString(2),
+                        c.getString(3),
+                        c.getInt(4) != 0,
+                        c.getDouble(5),
+                        c.getDouble(6),
+                        c.getLong(7),
+                        c.getInt(8)
+                ));
+            }
+        }
+        return result;
+    }
+
+    synchronized List<PendingCapture> listPendingCaptures() {
+        List<PendingCapture> result = new ArrayList<>();
+        SQLiteDatabase db = getReadableDatabase();
+        try (Cursor c = db.query(
+                "pending_captures",
+                new String[]{"id", "text", "received_at", "state", "error"},
+                null, null, null, null,
+                "received_at DESC, id DESC"
+        )) {
+            while (c.moveToNext()) {
+                result.add(new PendingCapture(
+                        c.getLong(0),
+                        c.getString(1),
+                        c.getDouble(2),
+                        c.getString(3),
+                        c.getString(4)
+                ));
+            }
+        }
+        return result;
+    }
+
+    private static ContentValues toItemValues(JSONObject row) throws Exception {
+        ContentValues values = new ContentValues();
+        values.put("id", row.getLong("id"));
+        values.put("kind", row.optString("kind", "idea"));
+        values.put("title", row.optString("title", ""));
+        values.put("details", row.optString("details", ""));
+        values.put("resolved", row.optInt("resolved", 0) != 0 ? 1 : 0);
+        values.put("received_at", row.optDouble("received_at", 0.0));
+        values.put("updated_at", row.optDouble("updated_at", row.optDouble("received_at", 0.0)));
+        values.put("revision", row.optLong("revision", 0L));
+        values.put("source_count", Math.max(1, row.optInt("source_count", 1)));
+        return values;
+    }
+
+    private static long getLongMeta(SQLiteDatabase db, String key, long fallback) {
+        try (Cursor c = db.query("meta", new String[]{"value"}, "key=?", new String[]{key}, null, null, null)) {
+            if (c.moveToFirst()) {
+                try {
+                    return Long.parseLong(c.getString(0));
+                } catch (NumberFormatException ignored) {
+                }
+            }
+        }
+        return fallback;
+    }
+
+    private static void setMeta(SQLiteDatabase db, String key, String value) {
+        ContentValues values = new ContentValues();
+        values.put("key", key);
+        values.put("value", value);
+        db.insertWithOnConflict("meta", null, values, SQLiteDatabase.CONFLICT_REPLACE);
+    }
+
+    private static String joinAnd(List<String> parts) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < parts.size(); i++) {
+            if (i > 0) sb.append(" AND ");
+            sb.append(parts.get(i));
+        }
+        return sb.toString();
+    }
+}

@@ -1,0 +1,1557 @@
+package net.thoughttodo.app;
+
+import android.Manifest;
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
+import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
+import android.graphics.drawable.StateListDrawable;
+import android.net.Uri;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.text.Editable;
+import android.text.InputFilter;
+import android.text.InputType;
+import android.text.TextUtils;
+import android.text.TextWatcher;
+import android.view.Gravity;
+import android.view.View;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.ImageButton;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.text.SimpleDateFormat;
+import java.util.Calendar;
+import java.util.Date;
+import java.util.List;
+import java.util.Locale;
+import java.util.TimeZone;
+import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+public final class MainActivity extends Activity {
+    // Minimalist Ins Palette (Alabaster / Cream / Stone / Espresso / Morandi Earth)
+    private static final int CANVAS = 0xfffaf8f5;
+    private static final int CARD = 0xffffffff;
+    private static final int CARD_DONE = 0xfff6f4f0;
+    private static final int STONE = 0xfff2efea;
+    private static final int STONE_DISABLED = 0xffe9e4dc;
+    private static final int HAIRLINE = 0xffebe6df;
+    private static final int RING_CHECK = 0xffc9c2b8;
+    private static final int INK = 0xff1c1b1a;
+    private static final int INK_SECONDARY = 0xff7a736a;
+    private static final int INK_MUTED = 0xffa69f96;
+    private static final int REC_ACTIVE = 0xffc85a4b;
+    private static final int REC_HALO = 0xfff8e7e4;
+    private static final int TAG_Q_BG = 0xfff5ece7;
+    private static final int TAG_Q_INK = 0xff8f5a42;
+    private static final int TAG_I_BG = 0xffeef2ec;
+    private static final int TAG_I_INK = 0xff566b54;
+    private static final int WARN_BG = 0xfffbf5ee;
+    private static final int WARN_BORDER = 0xffeadac7;
+    private static final int WARN_INK = 0xff9a6b3f;
+    private static final int DANGER_INK = 0xffb24c3e;
+
+    private static final String VOICE_HINT = "轻点录音，本机离线转写";
+    private static final int MIC_PERMISSION = 41;
+    private static final int EXPORT_TRANSCRIPT = 42;
+    private static final int MAX_DRAFT = 4000;
+    private static final int TAB_CAPTURE = 0;
+    private static final int TAB_LIST = 1;
+
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final ExecutorService network = Executors.newSingleThreadExecutor();
+    private final Runnable polling = this::checkLatest;
+    private final Runnable voiceRefresh = this::refreshVoice;
+    private final Runnable pendingSyncRefresh = () -> syncLatest(true);
+
+    private SharedPreferences saved;
+    private LocalTodoStore localStore;
+
+    // Navigation & shared header
+    private TextView dateCaption;
+    private Button tabCapture, tabList;
+    private ScrollView capturePage, todoPage;
+    private int activeTab = TAB_CAPTURE;
+
+    // Capture tab views
+    private FrameLayout micHalo;
+    private EditText draft;
+    private Button send, transcriptButton, jumpListButton;
+    private ImageButton mic;
+    private TextView micCaption, voiceStatus, sendStatus, draftCount;
+
+    // Todo list tab views
+    private TextView listMetaView;
+    private Button refreshButton, addItemButton;
+    private EditText searchInput;
+    private Button statusAllBtn, statusOpenBtn, statusDoneBtn;
+    private Button kindAllBtn, kindQuestionBtn, kindIdeaBtn;
+    private LinearLayout pendingSection, pendingListContainer, todoCardsContainer;
+
+    // Local filters
+    private int filterResolved = -1; // -1 = all, 0 = open, 1 = done
+    private String filterKind = "";  // "" = all, "question", "idea"
+    private String filterQuery = "";
+
+    // Runtime state
+    private File latestVoice;
+    private boolean listening, ending, sending, visible, checking, stopPressed, syncing;
+    private long voiceLaunchDeadline;
+    private String lastSyncNotice = "";
+
+    @Override
+    public void onCreate(Bundle state) {
+        super.onCreate(state);
+        saved = getSharedPreferences("thought_todo", MODE_PRIVATE);
+        ensureEndpoint();
+        localStore = new LocalTodoStore(this);
+        getWindow().setStatusBarColor(CANVAS);
+        getWindow().setNavigationBarColor(CANVAS);
+        getWindow().getDecorView().setSystemUiVisibility(
+                View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+        buildShell();
+    }
+
+    private void ensureEndpoint() {
+        if (!AppConfig.DEFAULT_ORIGIN.isEmpty() && !AppConfig.DEFAULT_API_KEY.isEmpty()) {
+            saved.edit()
+                    .putString("origin", AppConfig.DEFAULT_ORIGIN)
+                    .putString("token", AppConfig.DEFAULT_API_KEY)
+                    .apply();
+        }
+    }
+
+    private String endpointOrigin() {
+        String value = saved.getString("origin", AppConfig.DEFAULT_ORIGIN);
+        return value.isEmpty() ? AppConfig.DEFAULT_ORIGIN : value;
+    }
+
+    private String endpointToken() {
+        String value = saved.getString("token", AppConfig.DEFAULT_API_KEY);
+        return value.isEmpty() ? AppConfig.DEFAULT_API_KEY : value;
+    }
+
+    private void buildShell() {
+        LinearLayout root = column();
+        root.setBackgroundColor(CANVAS);
+        root.setFocusableInTouchMode(true);
+
+        int maxWidth = Math.min(dp(540), getResources().getDisplayMetrics().widthPixels);
+
+        // Minimalist Editorial Header + Segmented Pill Switcher
+        FrameLayout topHost = new FrameLayout(this);
+        LinearLayout topFrame = column();
+        topFrame.setPadding(dp(22), dp(16), dp(22), dp(10));
+        topHost.addView(topFrame, new FrameLayout.LayoutParams(maxWidth, -2, Gravity.CENTER_HORIZONTAL));
+        root.addView(topHost, new LinearLayout.LayoutParams(-1, -2));
+
+        LinearLayout header = new LinearLayout(this);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView mark = label("✓", 14, INK);
+        mark.setGravity(Gravity.CENTER);
+        mark.setTypeface(null, Typeface.BOLD);
+        mark.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        mark.setBackground(surface(STONE, 10, 0));
+        header.addView(mark, new LinearLayout.LayoutParams(dp(28), dp(28)));
+
+        TextView brand = label("随手待办", 17, INK);
+        brand.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        brand.setLetterSpacing(0.05f);
+        LinearLayout.LayoutParams brandLayout = new LinearLayout.LayoutParams(0, -2, 1);
+        brandLayout.setMarginStart(dp(10));
+        header.addView(brand, brandLayout);
+
+        dateCaption = label(formatTodayHeader(), 12, INK_MUTED);
+        dateCaption.setLetterSpacing(0.04f);
+        header.addView(dateCaption, new LinearLayout.LayoutParams(-2, -2));
+        topFrame.addView(header);
+
+        // Soft stone capsule segmented tabs
+        LinearLayout tabs = new LinearLayout(this);
+        tabs.setBackground(surface(STONE, 20, 0));
+        tabs.setPadding(dp(4), dp(4), dp(4), dp(4));
+        tabCapture = tabButton("记录");
+        tabList = tabButton("待办");
+        tabCapture.setOnClickListener(v -> switchTab(TAB_CAPTURE));
+        tabList.setOnClickListener(v -> switchTab(TAB_LIST));
+        tabs.addView(tabCapture, new LinearLayout.LayoutParams(0, dp(36), 1));
+        tabs.addView(tabList, new LinearLayout.LayoutParams(0, dp(36), 1));
+        add(topFrame, tabs, -2, 16);
+
+        // Swappable content area
+        FrameLayout pages = new FrameLayout(this);
+        root.addView(pages, new LinearLayout.LayoutParams(-1, 0, 1));
+
+        capturePage = buildCapturePage(maxWidth);
+        todoPage = buildTodoPage(maxWidth);
+        pages.addView(capturePage, new FrameLayout.LayoutParams(-1, -1));
+        pages.addView(todoPage, new FrameLayout.LayoutParams(-1, -1));
+
+        setContentView(root);
+        switchTab(TAB_CAPTURE);
+        renderLocalTodoList();
+        updateControls();
+    }
+
+    private ScrollView buildCapturePage(int maxWidth) {
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.setBackgroundColor(CANVAS);
+        scroll.setVerticalScrollBarEnabled(false);
+
+        FrameLayout canvas = new FrameLayout(this);
+        scroll.addView(canvas);
+        LinearLayout frame = column();
+        frame.setPadding(dp(22), dp(8), dp(22), dp(32));
+        canvas.addView(frame, new FrameLayout.LayoutParams(maxWidth, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL));
+
+        // Clean pure-white voice capture card
+        LinearLayout recording = column();
+        recording.setGravity(Gravity.CENTER_HORIZONTAL);
+        recording.setBackground(surface(CARD, 24, HAIRLINE));
+        recording.setPadding(dp(20), dp(26), dp(20), dp(22));
+        add(frame, recording, -2, 4);
+
+        micHalo = new FrameLayout(this);
+        micHalo.setBackground(surface(STONE, 45, 0));
+        micHalo.setPadding(dp(8), dp(8), dp(8), dp(8));
+
+        mic = new ImageButton(this);
+        mic.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        mic.setPadding(dp(21), dp(21), dp(21), dp(21));
+        mic.setOnClickListener(view -> toggleVoice());
+        micHalo.addView(mic, new FrameLayout.LayoutParams(dp(72), dp(72), Gravity.CENTER));
+        recording.addView(micHalo, new LinearLayout.LayoutParams(dp(88), dp(88)));
+
+        micCaption = label("", 15, INK);
+        micCaption.setGravity(Gravity.CENTER);
+        micCaption.setLetterSpacing(0.03f);
+        micCaption.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        micCaption.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        add(recording, micCaption, -2, 14);
+
+        voiceStatus = label(VOICE_HINT, 12, INK_MUTED);
+        voiceStatus.setGravity(Gravity.CENTER);
+        voiceStatus.setMaxLines(3);
+        voiceStatus.setEllipsize(TextUtils.TruncateAt.END);
+        voiceStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        add(recording, voiceStatus, -2, 5);
+
+        transcriptButton = pillButton("查看最近转写", false);
+        transcriptButton.setVisibility(View.GONE);
+        transcriptButton.setOnClickListener(view -> showTranscript());
+        LinearLayout.LayoutParams transParams = new LinearLayout.LayoutParams(-2, -2);
+        transParams.topMargin = dp(12);
+        recording.addView(transcriptButton, transParams);
+
+        // Airy pure-white journal draft card
+        LinearLayout draftCard = column();
+        draftCard.setBackground(surface(CARD, 22, HAIRLINE));
+        draftCard.setPadding(dp(18), dp(16), dp(18), dp(14));
+        add(frame, draftCard, -2, 14);
+
+        LinearLayout draftHead = new LinearLayout(this);
+        draftHead.setGravity(Gravity.CENTER_VERTICAL);
+        TextView draftLabel = label("随手记", 13, INK_SECONDARY);
+        draftLabel.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        draftLabel.setLetterSpacing(0.04f);
+        draftHead.addView(draftLabel, new LinearLayout.LayoutParams(0, -2, 1));
+        draftCount = label("", 11, INK_MUTED);
+        draftCount.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        draftHead.addView(draftCount, new LinearLayout.LayoutParams(-2, -2));
+        draftCard.addView(draftHead);
+
+        draft = new EditText(this);
+        draft.setId(View.generateViewId());
+        draftLabel.setLabelFor(draft.getId());
+        draft.setGravity(Gravity.TOP | Gravity.START);
+        draft.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        draft.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
+        draft.setTextSize(15.5f);
+        draft.setLineSpacing(dp(5), 1.0f);
+        draft.setTextColor(INK);
+        draft.setHintTextColor(INK_MUTED);
+        draft.setHint("写下一个想法，或一个想弄清的问题…");
+        draft.setFilters(new InputFilter[]{new InputFilter.LengthFilter(MAX_DRAFT)});
+        draft.setPadding(0, dp(10), 0, dp(4));
+        draft.setBackgroundColor(Color.TRANSPARENT);
+        draft.setMinLines(4);
+        draft.setMaxLines(8);
+        draft.setText(saved.getString("draft", ""));
+        add(draftCard, draft, -2, 2);
+
+        send = primaryButton("确认发送");
+        add(frame, send, -2, 16);
+        send.setOnClickListener(view -> sendDraft());
+
+        sendStatus = label("", 13, INK_SECONDARY);
+        sendStatus.setGravity(Gravity.CENTER);
+        if (!saved.getString("request", "").isEmpty()) {
+            sendStatus.setText(pendingDraftMatches(draft.getText().toString().trim())
+                    ? "上次记录尚未发出，可点击重试。"
+                    : "上次记录仍在整理中，可在待办中查看。");
+        }
+        sendStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        add(frame, sendStatus, -2, 10);
+
+        jumpListButton = outlineButton("前往待办清单 →");
+        jumpListButton.setVisibility(View.GONE);
+        jumpListButton.setOnClickListener(v -> switchTab(TAB_LIST));
+        add(frame, jumpListButton, -2, 10);
+
+        draft.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
+                saved.edit().putString("draft", s.toString()).apply();
+                updateControls();
+            }
+            @Override public void afterTextChanged(Editable text) {}
+        });
+        return scroll;
+    }
+
+    private ScrollView buildTodoPage(int maxWidth) {
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.setBackgroundColor(CANVAS);
+        scroll.setVerticalScrollBarEnabled(false);
+
+        FrameLayout canvas = new FrameLayout(this);
+        scroll.addView(canvas);
+        LinearLayout frame = column();
+        frame.setPadding(dp(22), dp(6), dp(22), dp(32));
+        canvas.addView(frame, new FrameLayout.LayoutParams(maxWidth, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL));
+
+        // Editorial summary & minimal action buttons
+        LinearLayout topBar = new LinearLayout(this);
+        topBar.setGravity(Gravity.CENTER_VERTICAL);
+        listMetaView = label("", 13, INK_SECONDARY);
+        listMetaView.setMaxLines(2);
+        topBar.addView(listMetaView, new LinearLayout.LayoutParams(0, -2, 1));
+
+        refreshButton = pillButton("刷新", false);
+        refreshButton.setOnClickListener(v -> syncLatest(false));
+        LinearLayout.LayoutParams refParams = new LinearLayout.LayoutParams(-2, -2);
+        refParams.setMarginStart(dp(6));
+        topBar.addView(refreshButton, refParams);
+
+        addItemButton = pillButton("+ 新建", true);
+        addItemButton.setOnClickListener(v -> openCreateItemDialog());
+        LinearLayout.LayoutParams addParams = new LinearLayout.LayoutParams(-2, -2);
+        addParams.setMarginStart(dp(6));
+        topBar.addView(addItemButton, addParams);
+        add(frame, topBar, -2, 4);
+
+        // Minimalist search capsule
+        searchInput = new EditText(this);
+        searchInput.setSingleLine(true);
+        searchInput.setHint("搜索待办…");
+        searchInput.setTextSize(14);
+        searchInput.setTextColor(INK);
+        searchInput.setHintTextColor(INK_MUTED);
+        searchInput.setBackground(surface(CARD, 22, HAIRLINE));
+        searchInput.setPadding(dp(16), dp(11), dp(16), dp(11));
+        searchInput.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
+                filterQuery = s.toString();
+                renderLocalTodoList();
+            }
+            @Override public void afterTextChanged(Editable s) {}
+        });
+        add(frame, searchInput, -2, 12);
+
+        // Minimalist chip rows
+        LinearLayout statusChips = new LinearLayout(this);
+        statusAllBtn = chipButton("全部");
+        statusOpenBtn = chipButton("未完成");
+        statusDoneBtn = chipButton("已完成");
+        statusAllBtn.setOnClickListener(v -> { filterResolved = -1; renderLocalTodoList(); });
+        statusOpenBtn.setOnClickListener(v -> { filterResolved = 0; renderLocalTodoList(); });
+        statusDoneBtn.setOnClickListener(v -> { filterResolved = 1; renderLocalTodoList(); });
+        addChip(statusChips, statusAllBtn, false);
+        addChip(statusChips, statusOpenBtn, true);
+        addChip(statusChips, statusDoneBtn, true);
+        add(frame, statusChips, -2, 10);
+
+        LinearLayout kindChips = new LinearLayout(this);
+        kindAllBtn = chipButton("全部类型");
+        kindQuestionBtn = chipButton("问题");
+        kindIdeaBtn = chipButton("想法");
+        kindAllBtn.setOnClickListener(v -> { filterKind = ""; renderLocalTodoList(); });
+        kindQuestionBtn.setOnClickListener(v -> { filterKind = "question"; renderLocalTodoList(); });
+        kindIdeaBtn.setOnClickListener(v -> { filterKind = "idea"; renderLocalTodoList(); });
+        addChip(kindChips, kindAllBtn, false);
+        addChip(kindChips, kindQuestionBtn, true);
+        addChip(kindChips, kindIdeaBtn, true);
+        add(frame, kindChips, -2, 7);
+
+        // Pending / failed captures banner
+        pendingSection = column();
+        pendingSection.setBackground(surface(WARN_BG, 18, WARN_BORDER));
+        pendingSection.setPadding(dp(15), dp(13), dp(15), dp(13));
+        pendingSection.setVisibility(View.GONE);
+        TextView pendingHeading = label("待整理", 13, WARN_INK);
+        pendingHeading.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        pendingHeading.setLetterSpacing(0.04f);
+        pendingSection.addView(pendingHeading);
+        pendingListContainer = column();
+        add(pendingSection, pendingListContainer, -2, 8);
+        add(frame, pendingSection, -2, 14);
+
+        // Todo cards container
+        todoCardsContainer = column();
+        add(frame, todoCardsContainer, -2, 14);
+
+        return scroll;
+    }
+
+    private void switchTab(int tab) {
+        activeTab = tab;
+        capturePage.setVisibility(tab == TAB_CAPTURE ? View.VISIBLE : View.GONE);
+        todoPage.setVisibility(tab == TAB_LIST ? View.VISIBLE : View.GONE);
+        if (tab == TAB_LIST) {
+            hideKeyboard();
+            jumpListButton.setVisibility(View.GONE);
+            renderLocalTodoList();
+            syncLatest(true);
+        } else {
+            main.removeCallbacks(pendingSyncRefresh);
+        }
+        updateTabStyles();
+    }
+
+    private void updateTabStyles() {
+        LocalTodoStore.Counts counts = localStore.counts();
+        tabCapture.setText("记录");
+        tabList.setText(counts.open > 0 ? "待办 · " + counts.open : "待办");
+        styleTabButton(tabCapture, activeTab == TAB_CAPTURE);
+        styleTabButton(tabList, activeTab == TAB_LIST);
+    }
+
+    private void styleTabButton(Button btn, boolean selected) {
+        btn.setBackground(selected ? surface(CARD, 16, HAIRLINE) : null);
+        btn.setTextColor(selected ? INK : INK_SECONDARY);
+        btn.setTypeface(Typeface.create(selected ? "sans-serif-medium" : "sans-serif", Typeface.NORMAL));
+    }
+
+    private void syncLatest(boolean quiet) {
+        main.removeCallbacks(pendingSyncRefresh);
+        String origin = endpointOrigin();
+        String token = endpointToken();
+        if (origin.isEmpty() || token.isEmpty() || syncing) return;
+        syncing = true;
+        if (!quiet) lastSyncNotice = "";
+        updateListHeader();
+
+        long since = localStore.getSyncVersion();
+        network.execute(() -> {
+            try {
+                JSONObject response = Api.get(origin, "/api/sync?since=" + since, token);
+                localStore.applySync(response);
+                main.post(() -> {
+                    if (isDestroyed()) return;
+                    syncing = false;
+                    lastSyncNotice = "";
+                    renderLocalTodoList();
+                    schedulePendingRefreshIfNeeded();
+                });
+            } catch (Exception error) {
+                main.post(() -> {
+                    if (isDestroyed()) return;
+                    syncing = false;
+                    lastSyncNotice = "网络暂不可用，当前显示离线内容";
+                    updateListHeader();
+                });
+            }
+        });
+    }
+
+    private void schedulePendingRefreshIfNeeded() {
+        main.removeCallbacks(pendingSyncRefresh);
+        if (!visible || activeTab != TAB_LIST) return;
+        for (LocalTodoStore.PendingCapture cap : localStore.listPendingCaptures()) {
+            if ("queued".equals(cap.state) || "processing".equals(cap.state)) {
+                main.postDelayed(pendingSyncRefresh, 3000);
+                return;
+            }
+        }
+    }
+
+    private void updateListHeader() {
+        LocalTodoStore.Counts counts = localStore.counts();
+        if (syncing) {
+            listMetaView.setText("更新中…");
+            listMetaView.setTextColor(INK_SECONDARY);
+        } else if (!lastSyncNotice.isEmpty()) {
+            listMetaView.setText(lastSyncNotice);
+            listMetaView.setTextColor(WARN_INK);
+        } else {
+            long syncedAt = localStore.getLastSyncedAt();
+            String clock = syncedAt > 0 ? " · " + formatClock(syncedAt) + " 更新" : "";
+            String summary = counts.total == 0 ? "暂无待办" : counts.open + " 项未完成";
+            listMetaView.setText(summary + clock);
+            listMetaView.setTextColor(INK_SECONDARY);
+        }
+        refreshButton.setEnabled(!syncing);
+        addItemButton.setEnabled(!syncing);
+        updateTabStyles();
+    }
+
+    private void renderLocalTodoList() {
+        updateListHeader();
+        styleChip(statusAllBtn, filterResolved == -1);
+        styleChip(statusOpenBtn, filterResolved == 0);
+        styleChip(statusDoneBtn, filterResolved == 1);
+        styleChip(kindAllBtn, filterKind.isEmpty());
+        styleChip(kindQuestionBtn, "question".equals(filterKind));
+        styleChip(kindIdeaBtn, "idea".equals(filterKind));
+
+        List<LocalTodoStore.PendingCapture> pending = localStore.listPendingCaptures();
+        pendingListContainer.removeAllViews();
+        if (pending.isEmpty()) {
+            pendingSection.setVisibility(View.GONE);
+        } else {
+            pendingSection.setVisibility(View.VISIBLE);
+            for (int i = 0; i < pending.size(); i++) {
+                pendingListContainer.addView(buildPendingCard(pending.get(i), i > 0));
+            }
+        }
+
+        List<LocalTodoStore.TodoItem> items = localStore.queryItems(filterKind, filterResolved, filterQuery);
+        todoCardsContainer.removeAllViews();
+        if (items.isEmpty()) {
+            todoCardsContainer.addView(buildEmptyCard());
+            return;
+        }
+        for (int i = 0; i < items.size(); i++) {
+            todoCardsContainer.addView(buildTodoCard(items.get(i), i > 0));
+        }
+    }
+
+    private View buildPendingCard(LocalTodoStore.PendingCapture cap, boolean topGap) {
+        LinearLayout card = column();
+        card.setBackground(surface(CARD, 14, WARN_BORDER));
+        card.setPadding(dp(13), dp(11), dp(13), dp(11));
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+        if (topGap) params.topMargin = dp(8);
+        card.setLayoutParams(params);
+
+        String stateLabel = "failed".equals(cap.state) ? "整理暂未完成" : "正在整理…";
+        TextView meta = label(stateLabel + " · " + formatBeijing(cap.receivedAt), 11, WARN_INK);
+        meta.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        card.addView(meta);
+
+        TextView body = label(cap.text, 14, INK);
+        body.setLineSpacing(dp(3), 1.0f);
+        body.setMaxLines(3);
+        body.setEllipsize(TextUtils.TruncateAt.END);
+        add(card, body, -2, 5);
+
+        if ("failed".equals(cap.state)) {
+            Button retry = pillButton("重试整理", true);
+            retry.setOnClickListener(v -> retryCapture(cap.id, retry));
+            LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(-2, -2);
+            rp.topMargin = dp(10);
+            card.addView(retry, rp);
+        }
+        return card;
+    }
+
+    private View buildTodoCard(LocalTodoStore.TodoItem item, boolean topGap) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.HORIZONTAL);
+        card.setGravity(Gravity.TOP);
+        card.setBackground(ripple(item.resolved ? CARD_DONE : CARD, 18, HAIRLINE));
+        card.setPadding(dp(14), dp(15), dp(16), dp(15));
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+        if (topGap) params.topMargin = dp(10);
+        card.setLayoutParams(params);
+
+        // Minimalist circular check button
+        FrameLayout checkHit = new FrameLayout(this);
+        checkHit.setPadding(dp(0), dp(2), dp(12), dp(8));
+        TextView check = label(item.resolved ? "✓" : "", 12, Color.WHITE);
+        check.setGravity(Gravity.CENTER);
+        check.setTypeface(null, Typeface.BOLD);
+        check.setBackground(circleCheck(item.resolved));
+        checkHit.addView(check, new FrameLayout.LayoutParams(dp(22), dp(22)));
+        checkHit.setContentDescription(item.resolved ? "标为未完成" : "标为已完成");
+        checkHit.setOnClickListener(v -> toggleItemResolved(item));
+        card.addView(checkHit, new LinearLayout.LayoutParams(-2, -2));
+
+        // Clean editorial content block
+        LinearLayout body = column();
+        LinearLayout metaRow = new LinearLayout(this);
+        metaRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        boolean isQuestion = "question".equals(item.kind);
+        TextView kindTag = label(isQuestion ? "问题" : "想法", 10.5f, isQuestion ? TAG_Q_INK : TAG_I_INK);
+        kindTag.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        kindTag.setBackground(surface(isQuestion ? TAG_Q_BG : TAG_I_BG, 8, 0));
+        kindTag.setPadding(dp(7), dp(2), dp(7), dp(2));
+        metaRow.addView(kindTag, new LinearLayout.LayoutParams(-2, -2));
+
+        TextView timeView = label(formatBeijing(item.receivedAt), 11, INK_MUTED);
+        LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(-2, -2);
+        tp.setMarginStart(dp(8));
+        metaRow.addView(timeView, tp);
+
+        if (item.sourceCount > 1) {
+            TextView merges = label("补充 " + (item.sourceCount - 1), 10.5f, INK_SECONDARY);
+            merges.setBackground(surface(STONE, 8, 0));
+            merges.setPadding(dp(6), dp(2), dp(6), dp(2));
+            LinearLayout.LayoutParams mp = new LinearLayout.LayoutParams(-2, -2);
+            mp.setMarginStart(dp(6));
+            metaRow.addView(merges, mp);
+        }
+        body.addView(metaRow);
+
+        TextView title = label(item.title, 15.5f, item.resolved ? INK_MUTED : INK);
+        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        title.setLineSpacing(dp(3), 1.0f);
+        if (item.resolved) {
+            title.setPaintFlags(title.getPaintFlags() | Paint.STRIKE_THRU_TEXT_FLAG);
+        }
+        add(body, title, -2, 7);
+
+        if (!item.details.isEmpty()) {
+            TextView details = label(item.details, 13.5f, item.resolved ? INK_MUTED : INK_SECONDARY);
+            details.setLineSpacing(dp(3), 1.0f);
+            details.setMaxLines(3);
+            details.setEllipsize(TextUtils.TruncateAt.END);
+            add(body, details, -2, 5);
+        }
+
+        card.addView(body, new LinearLayout.LayoutParams(0, -2, 1));
+        card.setOnClickListener(v -> openItemDetailDialog(item));
+        return card;
+    }
+
+    private View buildEmptyCard() {
+        LinearLayout card = column();
+        card.setGravity(Gravity.CENTER_HORIZONTAL);
+        card.setBackground(surface(CARD, 22, HAIRLINE));
+        card.setPadding(dp(24), dp(34), dp(24), dp(34));
+
+        boolean hasFilter = filterResolved != -1 || !filterKind.isEmpty() || !filterQuery.trim().isEmpty();
+        TextView text = label(
+                hasFilter ? "没有符合筛选条件的待办" : "还没有待办，去「记录」说一段想法，或点上方「+ 新建」",
+                13.5f, INK_MUTED);
+        text.setGravity(Gravity.CENTER);
+        text.setLineSpacing(dp(4), 1.0f);
+        card.addView(text);
+
+        if (hasFilter) {
+            Button btn = pillButton("清除筛选", false);
+            btn.setOnClickListener(v -> {
+                filterResolved = -1;
+                filterKind = "";
+                filterQuery = "";
+                searchInput.setText("");
+                renderLocalTodoList();
+            });
+            LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(-2, -2);
+            bp.topMargin = dp(14);
+            card.addView(btn, bp);
+        }
+        return card;
+    }
+
+    private void toggleItemResolved(LocalTodoStore.TodoItem item) {
+        boolean nextResolved = !item.resolved;
+        network.execute(() -> {
+            try {
+                JSONObject body = new JSONObject().put("resolved", nextResolved);
+                JSONObject resp = Api.post(endpointOrigin(), "/api/items/" + item.id + "/update", endpointToken(), body);
+                localStore.upsertItem(resp.getJSONObject("item"), resp.optLong("sync_version", 0L));
+                main.post(() -> {
+                    if (isDestroyed()) return;
+                    lastSyncNotice = "";
+                    renderLocalTodoList();
+                });
+            } catch (Exception error) {
+                main.post(() -> {
+                    if (isDestroyed()) return;
+                    lastSyncNotice = "网络暂不可用，状态未保存";
+                    updateListHeader();
+                });
+            }
+        });
+    }
+
+    private void retryCapture(long captureId, Button trigger) {
+        trigger.setEnabled(false);
+        trigger.setText("重试中…");
+        network.execute(() -> {
+            try {
+                Api.post(endpointOrigin(), "/api/captures/" + captureId + "/retry", endpointToken(), new JSONObject());
+                main.post(() -> {
+                    if (isDestroyed()) return;
+                    syncLatest(true);
+                });
+            } catch (Exception error) {
+                main.post(() -> {
+                    if (isDestroyed()) return;
+                    trigger.setEnabled(true);
+                    trigger.setText("重试整理");
+                    lastSyncNotice = "网络暂不可用，请稍后重试";
+                    updateListHeader();
+                });
+            }
+        });
+    }
+
+    private void openItemDetailDialog(LocalTodoStore.TodoItem item) {
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout content = column();
+        content.setPadding(dp(22), dp(14), dp(22), dp(10));
+        scroll.addView(content);
+
+        String kindText = "question".equals(item.kind) ? "问题" : "想法";
+        String stateText = item.resolved ? "已完成" : "未完成";
+        String meta = kindText + " · " + stateText + " · " + formatBeijingFull(item.receivedAt);
+        if (item.sourceCount > 1) {
+            meta += " · 合并 " + item.sourceCount + " 次";
+        }
+        TextView metaView = label(meta, 12, INK_MUTED);
+        content.addView(metaView);
+
+        TextView titleView = label(item.title, 17, INK);
+        titleView.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        titleView.setLineSpacing(dp(4), 1.0f);
+        titleView.setTextIsSelectable(true);
+        add(content, titleView, -2, 12);
+
+        TextView detailsView = label(item.details.isEmpty() ? "暂无补充说明" : item.details, 14.5f,
+                item.details.isEmpty() ? INK_MUTED : INK_SECONDARY);
+        detailsView.setLineSpacing(dp(4), 1.0f);
+        detailsView.setTextIsSelectable(true);
+        add(content, detailsView, -2, 8);
+
+        LinearLayout actions = new LinearLayout(this);
+        Button sourcesBtn = pillButton("原始记录", false);
+        Button deleteBtn = pillButton("删除", false);
+        deleteBtn.setTextColor(DANGER_INK);
+        actions.addView(sourcesBtn, new LinearLayout.LayoutParams(0, -2, 1));
+        LinearLayout.LayoutParams delParams = new LinearLayout.LayoutParams(0, -2, 1);
+        delParams.setMarginStart(dp(8));
+        actions.addView(deleteBtn, delParams);
+        add(content, actions, -2, 18);
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("详情")
+                .setView(scroll)
+                .setNegativeButton("关闭", null)
+                .setNeutralButton(item.resolved ? "标为未完成" : "标为已完成", (d, w) -> toggleItemResolved(item))
+                .setPositiveButton("编辑", (d, w) -> openEditItemDialog(item))
+                .create();
+
+        sourcesBtn.setOnClickListener(v -> openSourcesDialog(item));
+        deleteBtn.setOnClickListener(v -> confirmDeleteItem(item, dialog));
+        dialog.show();
+    }
+
+    private void openEditItemDialog(LocalTodoStore.TodoItem item) {
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout form = column();
+        form.setPadding(dp(22), dp(12), dp(22), dp(6));
+        scroll.addView(form);
+
+        final String[] selectedKind = {item.kind};
+        LinearLayout kindRow = new LinearLayout(this);
+        Button qBtn = chipButton("问题");
+        Button iBtn = chipButton("想法");
+        Runnable refreshKinds = () -> {
+            styleChip(qBtn, "question".equals(selectedKind[0]));
+            styleChip(iBtn, "idea".equals(selectedKind[0]));
+        };
+        qBtn.setOnClickListener(v -> { selectedKind[0] = "question"; refreshKinds.run(); });
+        iBtn.setOnClickListener(v -> { selectedKind[0] = "idea"; refreshKinds.run(); });
+        addChip(kindRow, qBtn, false);
+        addChip(kindRow, iBtn, true);
+        refreshKinds.run();
+        form.addView(kindRow);
+
+        TextView titleLabel = label("标题", 12, INK_MUTED);
+        add(form, titleLabel, -2, 14);
+        EditText titleEdit = new EditText(this);
+        titleEdit.setText(item.title);
+        titleEdit.setTextSize(15);
+        titleEdit.setTextColor(INK);
+        titleEdit.setFilters(new InputFilter[]{new InputFilter.LengthFilter(120)});
+        add(form, titleEdit, -2, 2);
+
+        TextView detailsLabel = label("说明", 12, INK_MUTED);
+        add(form, detailsLabel, -2, 10);
+        EditText detailsEdit = new EditText(this);
+        detailsEdit.setText(item.details);
+        detailsEdit.setTextSize(15);
+        detailsEdit.setTextColor(INK);
+        detailsEdit.setGravity(Gravity.TOP | Gravity.START);
+        detailsEdit.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        detailsEdit.setMinLines(4);
+        detailsEdit.setMaxLines(8);
+        detailsEdit.setFilters(new InputFilter[]{new InputFilter.LengthFilter(3000)});
+        add(form, detailsEdit, -2, 2);
+
+        TextView feedback = label("", 13, DANGER_INK);
+        add(form, feedback, -2, 8);
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("编辑待办")
+                .setView(scroll)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("保存", null)
+                .create();
+        dialog.show();
+        Button saveBtn = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+        saveBtn.setOnClickListener(v -> {
+            String newTitle = titleEdit.getText().toString().trim();
+            String newDetails = detailsEdit.getText().toString().trim();
+            if (newTitle.isEmpty()) {
+                feedback.setText("标题不能为空。");
+                return;
+            }
+            saveBtn.setEnabled(false);
+            feedback.setTextColor(INK_MUTED);
+            feedback.setText("保存中…");
+            network.execute(() -> {
+                try {
+                    JSONObject body = new JSONObject()
+                            .put("title", newTitle)
+                            .put("details", newDetails)
+                            .put("kind", selectedKind[0]);
+                    JSONObject resp = Api.post(endpointOrigin(), "/api/items/" + item.id + "/update", endpointToken(), body);
+                    localStore.upsertItem(resp.getJSONObject("item"), resp.optLong("sync_version", 0L));
+                    main.post(() -> {
+                        if (isDestroyed()) return;
+                        lastSyncNotice = "";
+                        renderLocalTodoList();
+                        if (dialog.isShowing()) dialog.dismiss();
+                    });
+                } catch (Exception error) {
+                    main.post(() -> {
+                        if (isDestroyed() || !dialog.isShowing()) return;
+                        feedback.setTextColor(DANGER_INK);
+                        feedback.setText("网络暂不可用，未能保存。");
+                        saveBtn.setEnabled(true);
+                    });
+                }
+            });
+        });
+    }
+
+    private void openCreateItemDialog() {
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout form = column();
+        form.setPadding(dp(22), dp(12), dp(22), dp(6));
+        scroll.addView(form);
+
+        final String[] selectedKind = {"idea"};
+        LinearLayout kindRow = new LinearLayout(this);
+        Button qBtn = chipButton("问题");
+        Button iBtn = chipButton("想法");
+        Runnable refreshKinds = () -> {
+            styleChip(qBtn, "question".equals(selectedKind[0]));
+            styleChip(iBtn, "idea".equals(selectedKind[0]));
+        };
+        qBtn.setOnClickListener(v -> { selectedKind[0] = "question"; refreshKinds.run(); });
+        iBtn.setOnClickListener(v -> { selectedKind[0] = "idea"; refreshKinds.run(); });
+        addChip(kindRow, qBtn, false);
+        addChip(kindRow, iBtn, true);
+        refreshKinds.run();
+        form.addView(kindRow);
+
+        TextView titleLabel = label("标题", 12, INK_MUTED);
+        add(form, titleLabel, -2, 14);
+        EditText titleEdit = new EditText(this);
+        titleEdit.setHint("写下待办标题");
+        titleEdit.setTextSize(15);
+        titleEdit.setTextColor(INK);
+        titleEdit.setHintTextColor(INK_MUTED);
+        titleEdit.setFilters(new InputFilter[]{new InputFilter.LengthFilter(120)});
+        add(form, titleEdit, -2, 2);
+
+        TextView detailsLabel = label("说明（可选）", 12, INK_MUTED);
+        add(form, detailsLabel, -2, 10);
+        EditText detailsEdit = new EditText(this);
+        detailsEdit.setHint("补充背景或细节");
+        detailsEdit.setTextSize(15);
+        detailsEdit.setTextColor(INK);
+        detailsEdit.setHintTextColor(INK_MUTED);
+        detailsEdit.setGravity(Gravity.TOP | Gravity.START);
+        detailsEdit.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        detailsEdit.setMinLines(3);
+        detailsEdit.setMaxLines(7);
+        detailsEdit.setFilters(new InputFilter[]{new InputFilter.LengthFilter(3000)});
+        add(form, detailsEdit, -2, 2);
+
+        TextView feedback = label("", 13, DANGER_INK);
+        add(form, feedback, -2, 8);
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("新建待办")
+                .setView(scroll)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("添加", null)
+                .create();
+        dialog.show();
+        Button createBtn = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+        createBtn.setOnClickListener(v -> {
+            String title = titleEdit.getText().toString().trim();
+            String details = detailsEdit.getText().toString().trim();
+            if (title.isEmpty()) {
+                feedback.setText("标题不能为空。");
+                return;
+            }
+            createBtn.setEnabled(false);
+            feedback.setTextColor(INK_MUTED);
+            feedback.setText("保存中…");
+            network.execute(() -> {
+                try {
+                    JSONObject body = new JSONObject()
+                            .put("kind", selectedKind[0])
+                            .put("title", title)
+                            .put("details", details);
+                    JSONObject resp = Api.post(endpointOrigin(), "/api/items", endpointToken(), body);
+                    localStore.upsertItem(resp.getJSONObject("item"), resp.optLong("sync_version", 0L));
+                    main.post(() -> {
+                        if (isDestroyed()) return;
+                        lastSyncNotice = "";
+                        renderLocalTodoList();
+                        if (dialog.isShowing()) dialog.dismiss();
+                    });
+                } catch (Exception error) {
+                    main.post(() -> {
+                        if (isDestroyed() || !dialog.isShowing()) return;
+                        feedback.setTextColor(DANGER_INK);
+                        feedback.setText("网络暂不可用，请稍后重试。");
+                        createBtn.setEnabled(true);
+                    });
+                }
+            });
+        });
+    }
+
+    private void confirmDeleteItem(LocalTodoStore.TodoItem item, AlertDialog parentDialog) {
+        new AlertDialog.Builder(this)
+                .setTitle("删除待办")
+                .setMessage("确定删除「" + item.title + "」？删除后无法恢复。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("删除", (d, w) -> network.execute(() -> {
+                    try {
+                        JSONObject resp = Api.post(endpointOrigin(), "/api/items/" + item.id + "/delete",
+                                endpointToken(), new JSONObject());
+                        localStore.deleteItem(item.id, resp.optLong("sync_version", 0L));
+                        main.post(() -> {
+                            if (isDestroyed()) return;
+                            lastSyncNotice = "";
+                            renderLocalTodoList();
+                            if (parentDialog.isShowing()) parentDialog.dismiss();
+                        });
+                    } catch (Exception error) {
+                        main.post(() -> {
+                            if (isDestroyed()) return;
+                            lastSyncNotice = "网络暂不可用，未能删除";
+                            updateListHeader();
+                        });
+                    }
+                }))
+                .show();
+    }
+
+    private void openSourcesDialog(LocalTodoStore.TodoItem item) {
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout box = column();
+        box.setPadding(dp(20), dp(12), dp(20), dp(12));
+        scroll.addView(box);
+        TextView status = label("读取原始记录…", 13, INK_MUTED);
+        box.addView(status);
+
+        final long[] nextBefore = {0L};
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("原始记录")
+                .setView(scroll)
+                .setNegativeButton("关闭", null)
+                .setPositiveButton("加载更早", null)
+                .create();
+        dialog.show();
+        Button moreBtn = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+        moreBtn.setVisibility(View.GONE);
+
+        Runnable loadPage = () -> {
+            moreBtn.setEnabled(false);
+            String path = "/api/items/" + item.id + "/sources"
+                    + (nextBefore[0] > 0 ? "?before=" + nextBefore[0] : "");
+            network.execute(() -> {
+                try {
+                    JSONObject resp = Api.get(endpointOrigin(), path, endpointToken());
+                    JSONArray sources = resp.optJSONArray("sources");
+                    long next = resp.isNull("next") ? 0L : resp.optLong("next", 0L);
+                    main.post(() -> {
+                        if (isDestroyed() || !dialog.isShowing()) return;
+                        status.setVisibility(View.GONE);
+                        if (sources != null) {
+                            for (int i = 0; i < sources.length(); i++) {
+                                JSONObject entry = sources.optJSONObject(i);
+                                if (entry == null) continue;
+                                LinearLayout card = column();
+                                card.setBackground(surface(CANVAS, 14, HAIRLINE));
+                                card.setPadding(dp(13), dp(11), dp(13), dp(11));
+                                TextView ts = label(formatBeijingFull(entry.optDouble("received_at", 0.0)), 11, INK_MUTED);
+                                card.addView(ts);
+                                TextView raw = label(entry.optString("text", ""), 14, INK);
+                                raw.setLineSpacing(dp(3), 1.0f);
+                                raw.setTextIsSelectable(true);
+                                add(card, raw, -2, 5);
+                                String extractedTitle = entry.optString("title", "");
+                                String extractedDetails = entry.optString("details", "");
+                                if (!extractedTitle.isEmpty()) {
+                                    String note = "整理：" + extractedTitle
+                                            + (extractedDetails.isEmpty() ? "" : " — " + extractedDetails);
+                                    add(card, label(note, 12, INK_SECONDARY), -2, 5);
+                                }
+                                add(box, card, -2, 8);
+                            }
+                        }
+                        nextBefore[0] = next;
+                        moreBtn.setVisibility(next > 0 ? View.VISIBLE : View.GONE);
+                        moreBtn.setEnabled(true);
+                    });
+                } catch (Exception error) {
+                    main.post(() -> {
+                        if (isDestroyed() || !dialog.isShowing()) return;
+                        status.setVisibility(View.VISIBLE);
+                        status.setTextColor(DANGER_INK);
+                        status.setText("网络暂不可用，无法读取原始记录。");
+                        moreBtn.setEnabled(true);
+                    });
+                }
+            });
+        };
+        moreBtn.setOnClickListener(v -> loadPage.run());
+        loadPage.run();
+    }
+
+    private void toggleVoice() {
+        if (VoiceRecordingService.active) {
+            stopPressed = true;
+            updateControls();
+            startService(new Intent(this, VoiceRecordingService.class).setAction(VoiceRecordingService.STOP));
+        } else if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, MIC_PERMISSION);
+        } else {
+            startVoice();
+        }
+    }
+
+    private void startVoice() {
+        if (!visible || VoiceRecordingService.active) return;
+        hideKeyboard();
+        VoiceRecordingService.error = null;
+        voiceLaunchDeadline = SystemClock.elapsedRealtime() + 3000;
+        ending = true;
+        try {
+            startForegroundService(new Intent(this, VoiceRecordingService.class));
+        } catch (RuntimeException error) {
+            voiceLaunchDeadline = 0;
+            VoiceRecordingService.error = "无法启动录音，请检查麦克风权限。";
+        }
+        refreshVoice();
+    }
+
+    private void hideKeyboard() {
+        android.view.inputmethod.InputMethodManager imm =
+                (android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+        if (imm != null && getWindow().getDecorView().getWindowToken() != null) {
+            imm.hideSoftInputFromWindow(getWindow().getDecorView().getWindowToken(), 0);
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(code, permissions, results);
+        if (code == MIC_PERMISSION) {
+            if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) startVoice();
+            else voiceStatus.setText("请在系统设置中允许麦克风权限，也可以直接打字。");
+        }
+    }
+
+    private void refreshVoice() {
+        main.removeCallbacks(voiceRefresh);
+        if (!visible) return;
+        listening = VoiceRecordingService.active;
+        long now = SystemClock.elapsedRealtime();
+        if (listening || VoiceRecordingService.error != null) voiceLaunchDeadline = 0;
+        if (!listening) {
+            stopPressed = false;
+            latestVoice = VoiceFiles.latestTranscript(this);
+        }
+        ending = VoiceRecordingService.finishing || (voiceLaunchDeadline > now);
+        transcriptButton.setVisibility(!listening && latestVoice != null ? View.VISIBLE : View.GONE);
+        if (VoiceRecordingService.finishing || stopPressed) {
+            voiceStatus.setText("正在完成转写…");
+        } else if (listening && VoiceRecordingService.startedAt > 0) {
+            long second = Math.max(0, (now - VoiceRecordingService.startedAt) / 1000);
+            voiceStatus.setText(String.format(Locale.ROOT, "%02d:%02d:%02d · 已转写 %d 段",
+                    second / 3600, second / 60 % 60, second % 60, VoiceRecordingService.writtenSegments));
+        } else if (listening || ending) {
+            voiceStatus.setText("正在准备录音…");
+        } else {
+            if (latestVoice != null && !sending) importTranscript();
+            if (VoiceRecordingService.error != null) voiceStatus.setText(VoiceRecordingService.error);
+            else if (latestVoice != null) voiceStatus.setText(latestVoice.length() == 0
+                    ? "未识别出语音" : "转写已完成，可直接编辑");
+            else voiceStatus.setText(VOICE_HINT);
+        }
+        updateControls();
+        main.postDelayed(voiceRefresh, 750);
+    }
+
+    private void importTranscript() {
+        String session = latestVoice.getParentFile().getName();
+        if (session.equals(saved.getString("voice_import", ""))) return;
+        try (BufferedReader reader = VoiceFiles.read(latestVoice)) {
+            String text = VoiceFiles.page(reader, MAX_DRAFT + 1);
+            String existing = draft.getText().toString();
+            String separator = existing.isEmpty() || existing.endsWith("\n") ? "" : "\n";
+            SharedPreferences.Editor edit = saved.edit().putString("voice_import", session);
+            if (!text.isEmpty() && existing.length() + separator.length() + text.length() <= MAX_DRAFT) {
+                String combined = existing + separator + text;
+                edit.putString("draft", combined).apply();
+                draft.setText(combined);
+            } else {
+                edit.apply();
+            }
+        } catch (IOException ignored) {
+        }
+    }
+
+    private void showTranscript() {
+        File file = latestVoice;
+        if (file == null) return;
+        BufferedReader reader;
+        try {
+            reader = VoiceFiles.read(file);
+        } catch (IOException error) {
+            voiceStatus.setText("暂时无法读取转写全文");
+            return;
+        }
+        ScrollView scroll = new ScrollView(this);
+        TextView page = label("", 15.5f, INK);
+        page.setLineSpacing(dp(4), 1.0f);
+        page.setPadding(dp(24), dp(12), dp(24), dp(16));
+        page.setTextIsSelectable(true);
+        scroll.addView(page);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("录音转写")
+                .setView(scroll).setNegativeButton("关闭", null)
+                .setNeutralButton("导出全文", (view, value) -> exportTranscript(file))
+                .setPositiveButton("下一页", null).create();
+        dialog.setOnDismissListener(view -> {
+            try { reader.close(); } catch (IOException ignored) {}
+        });
+        dialog.show();
+        Button next = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+        Runnable advance = () -> {
+            try {
+                String text = VoiceFiles.page(reader, 3500);
+                page.setText(text.isEmpty() ? "这段录音未识别出文字。" : text);
+                reader.mark(1);
+                next.setVisibility(reader.read() < 0 ? View.GONE : View.VISIBLE);
+                reader.reset();
+                scroll.scrollTo(0, 0);
+            } catch (IOException error) {
+                next.setVisibility(View.GONE);
+                page.setText("无法读取转写文字。");
+            }
+        };
+        next.setOnClickListener(view -> advance.run());
+        advance.run();
+    }
+
+    private void exportTranscript(File file) {
+        if (!saved.edit().putString("voice_export", file.getParentFile().getName()).commit()) {
+            voiceStatus.setText("无法开始导出转写全文");
+            return;
+        }
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("text/plain")
+                .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE, "随手待办-录音转写.txt");
+        try {
+            startActivityForResult(intent, EXPORT_TRANSCRIPT);
+        } catch (android.content.ActivityNotFoundException error) {
+            voiceStatus.setText("这台设备暂时无法打开文件保存界面");
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int code, int result, Intent data) {
+        super.onActivityResult(code, result, data);
+        if (code != EXPORT_TRANSCRIPT || result != RESULT_OK || data == null || data.getData() == null) return;
+        String session = saved.getString("voice_export", "");
+        if (!session.matches("[0-9]+-[0-9a-f-]{36}")) return;
+        File file = new File(new File(new File(getFilesDir(), "voice"), session), "transcript.txt");
+        Uri destination = data.getData();
+        network.execute(() -> {
+            String feedback = "已导出完整转写。";
+            try (FileInputStream input = new FileInputStream(file);
+                 OutputStream output = getContentResolver().openOutputStream(destination, "w")) {
+                if (output == null) throw new IOException("无法写入目标文件");
+                byte[] bytes = new byte[8192];
+                for (int count; (count = input.read(bytes)) != -1; ) output.write(bytes, 0, count);
+            } catch (IOException | SecurityException error) {
+                feedback = "导出失败，转写全文仍可查看。";
+            }
+            String message = feedback;
+            main.post(() -> { if (!isDestroyed()) sendStatus.setText(message); });
+        });
+    }
+
+    private void sendDraft() {
+        String text = draft.getText().toString().trim();
+        if (text.isEmpty()) return;
+        String requestId = pendingDraftMatches(text)
+                ? saved.getString("request", "") : UUID.randomUUID().toString();
+        main.removeCallbacks(polling);
+        sending = true;
+        sendStatus.setText("");
+        jumpListButton.setVisibility(View.GONE);
+        updateControls();
+        network.execute(() -> {
+            try {
+                if (!saved.edit().putString("request", requestId).putString("pending_text", text).commit()) {
+                    throw new Api.Failure(0, "暂无法保存草稿状态，请稍后重试。");
+                }
+                JSONObject body = new JSONObject().put("text", text).put("request_id", requestId);
+                JSONObject response = Api.post(endpointOrigin(), "/api/captures", endpointToken(), body);
+                long captureId = response.optLong("id", 0);
+                String state = response.optString("state");
+                if (captureId <= 0 || !("queued".equals(state) || "processing".equals(state)
+                        || "done".equals(state) || "failed".equals(state))) {
+                    throw new Api.Failure(0, "发送未确认，草稿已保留，可重试。");
+                }
+                main.post(() -> {
+                    if (isDestroyed()) return;
+                    sending = false;
+                    saved.edit().remove("pending_text").remove("request")
+                            .putLong("latest", captureId).putString("draft", "").apply();
+                    draft.setText("");
+                    voiceStatus.setText(VOICE_HINT);
+                    showState(response);
+                    updateControls();
+                });
+            } catch (Exception error) {
+                main.post(() -> {
+                    if (isDestroyed()) return;
+                    sending = false;
+                    sendStatus.setText("网络暂不可用，草稿已保留，可重试。");
+                    updateControls();
+                });
+            }
+        });
+    }
+
+    private boolean pendingDraftMatches(String text) {
+        return !saved.getString("request", "").isEmpty()
+                && text.equals(saved.getString("pending_text", ""));
+    }
+
+    private void checkLatest() {
+        if (!visible || checking || sending || !saved.getString("request", "").isEmpty()) return;
+        long id = saved.getLong("latest", 0);
+        if (id == 0) return;
+        checking = true;
+        network.execute(() -> {
+            try {
+                JSONObject result = Api.get(endpointOrigin(), "/api/captures/" + id, endpointToken());
+                main.post(() -> {
+                    checking = false;
+                    if (canShowProgress(id)) showState(result);
+                });
+            } catch (Exception error) {
+                main.post(() -> {
+                    checking = false;
+                    if (canShowProgress(id)) {
+                        sendStatus.setText("已提交，稍后可在待办中查看结果。");
+                        if (!(error instanceof Api.Failure) || ((Api.Failure) error).status != 404) {
+                            main.postDelayed(polling, 8000);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    private boolean canShowProgress(long id) {
+        return visible && !sending && saved.getString("request", "").isEmpty()
+                && id == saved.getLong("latest", 0);
+    }
+
+    private void showState(JSONObject value) {
+        main.removeCallbacks(polling);
+        switch (value.optString("state")) {
+            case "done":
+                int created = value.optInt("created_count", value.optInt("count"));
+                int reused = value.optInt("reused_count");
+                String progress = created > 0 ? "新增 " + created + " 条待办" : "";
+                if (reused > 0) progress += (created > 0 ? "，" : "") + "补充 " + reused + " 条已有待办";
+                sendStatus.setText(progress.isEmpty() ? "已整理完成" : progress);
+                jumpListButton.setVisibility(View.VISIBLE);
+                syncLatest(true);
+                break;
+            case "failed":
+                sendStatus.setText("已记录，整理暂未完成，可在待办中重试");
+                jumpListButton.setVisibility(View.VISIBLE);
+                syncLatest(true);
+                break;
+            default:
+                sendStatus.setText("已提交，正在整理…");
+                if (visible) main.postDelayed(polling, 1800);
+        }
+    }
+
+    private void updateControls() {
+        mic.setEnabled(!ending && !sending && !stopPressed);
+        String recordingAction = stopPressed || VoiceRecordingService.finishing ? "完成转写"
+                : listening ? "结束录音" : ending ? "准备中" : "开始录音";
+        mic.setContentDescription(recordingAction);
+        micCaption.setText(recordingAction);
+        if (mic.getDrawable() == null || mic.isActivated() != listening) {
+            mic.setActivated(listening);
+            mic.setImageResource(listening ? R.drawable.ic_stop : R.drawable.ic_mic);
+            mic.setBackground(ripple(listening ? REC_ACTIVE : INK, 36, 0));
+            mic.setImageTintList(ColorStateList.valueOf(Color.WHITE));
+            micHalo.setBackground(surface(listening ? REC_HALO : STONE, 45, 0));
+        }
+        draftCount.setText(draft.length() + " / " + MAX_DRAFT);
+        String text = draft.getText().toString().trim();
+        send.setText(sending ? "发送中…" : pendingDraftMatches(text) ? "重试发送" : "确认发送");
+        send.setEnabled(!sending && !listening && !text.isEmpty());
+        draft.setEnabled(!sending && !listening);
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        visible = true;
+        dateCaption.setText(formatTodayHeader());
+        refreshVoice();
+        checkLatest();
+        renderLocalTodoList();
+        syncLatest(true);
+    }
+
+    @Override
+    protected void onStop() {
+        visible = false;
+        main.removeCallbacks(polling);
+        main.removeCallbacks(voiceRefresh);
+        main.removeCallbacks(pendingSyncRefresh);
+        super.onStop();
+    }
+
+    @Override
+    protected void onDestroy() {
+        main.removeCallbacksAndMessages(null);
+        network.shutdownNow();
+        localStore.close();
+        super.onDestroy();
+    }
+
+    private static String formatTodayHeader() {
+        TimeZone tz = TimeZone.getTimeZone("Asia/Shanghai");
+        Calendar cal = Calendar.getInstance(tz);
+        String[] weekdays = {"周日", "周一", "周二", "周三", "周四", "周五", "周六"};
+        return (cal.get(Calendar.MONTH) + 1) + "月" + cal.get(Calendar.DAY_OF_MONTH) + "日 · "
+                + weekdays[cal.get(Calendar.DAY_OF_WEEK) - 1];
+    }
+
+    private static String formatBeijing(double epochSeconds) {
+        long ms = Math.round(epochSeconds * 1000.0);
+        TimeZone tz = TimeZone.getTimeZone("Asia/Shanghai");
+        Calendar now = Calendar.getInstance(tz);
+        Calendar then = Calendar.getInstance(tz);
+        then.setTimeInMillis(ms);
+        String pattern = now.get(Calendar.YEAR) == then.get(Calendar.YEAR) ? "MM-dd HH:mm" : "yyyy-MM-dd HH:mm";
+        SimpleDateFormat fmt = new SimpleDateFormat(pattern, Locale.ROOT);
+        fmt.setTimeZone(tz);
+        return fmt.format(new Date(ms));
+    }
+
+    private static String formatBeijingFull(double epochSeconds) {
+        long ms = Math.round(epochSeconds * 1000.0);
+        SimpleDateFormat fmt = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.ROOT);
+        fmt.setTimeZone(TimeZone.getTimeZone("Asia/Shanghai"));
+        return fmt.format(new Date(ms));
+    }
+
+    private static String formatClock(long epochMillis) {
+        SimpleDateFormat fmt = new SimpleDateFormat("HH:mm", Locale.ROOT);
+        fmt.setTimeZone(TimeZone.getTimeZone("Asia/Shanghai"));
+        return fmt.format(new Date(epochMillis));
+    }
+
+    private LinearLayout column() {
+        LinearLayout layout = new LinearLayout(this);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        return layout;
+    }
+
+    private TextView label(String value, float size, int color) {
+        TextView label = new TextView(this);
+        label.setText(value);
+        label.setTextSize(size);
+        label.setTextColor(color);
+        return label;
+    }
+
+    private Button primaryButton(String text) {
+        Button button = new Button(this);
+        button.setMinHeight(dp(50));
+        button.setMinimumHeight(dp(50));
+        button.setStateListAnimator(null);
+        button.setText(text);
+        button.setTextSize(15);
+        button.setLetterSpacing(0.04f);
+        button.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        button.setAllCaps(false);
+        button.setPadding(dp(18), dp(10), dp(18), dp(10));
+        StateListDrawable states = new StateListDrawable();
+        states.addState(new int[]{-android.R.attr.state_enabled}, surface(STONE_DISABLED, 25, 0));
+        states.addState(new int[]{}, ripple(INK, 25, 0));
+        button.setBackground(states);
+        button.setTextColor(new ColorStateList(
+                new int[][]{new int[]{-android.R.attr.state_enabled}, new int[]{}},
+                new int[]{INK_MUTED, Color.WHITE}));
+        return button;
+    }
+
+    private Button outlineButton(String text) {
+        Button button = new Button(this);
+        button.setMinHeight(dp(44));
+        button.setMinimumHeight(dp(44));
+        button.setStateListAnimator(null);
+        button.setText(text);
+        button.setTextSize(14);
+        button.setAllCaps(false);
+        button.setPadding(dp(16), dp(8), dp(16), dp(8));
+        button.setBackground(ripple(CARD, 22, HAIRLINE));
+        button.setTextColor(INK);
+        return button;
+    }
+
+    private Button pillButton(String text, boolean solid) {
+        Button button = new Button(this);
+        button.setMinHeight(dp(32));
+        button.setMinimumHeight(dp(32));
+        button.setMinWidth(0);
+        button.setMinimumWidth(0);
+        button.setStateListAnimator(null);
+        button.setText(text);
+        button.setTextSize(12.5f);
+        button.setTypeface(Typeface.create(solid ? "sans-serif-medium" : "sans-serif", Typeface.NORMAL));
+        button.setAllCaps(false);
+        button.setPadding(dp(13), dp(5), dp(13), dp(5));
+        button.setBackground(ripple(solid ? INK : CARD, 16, solid ? 0 : HAIRLINE));
+        button.setTextColor(solid ? Color.WHITE : INK_SECONDARY);
+        return button;
+    }
+
+    private Button tabButton(String text) {
+        Button button = new Button(this);
+        button.setMinHeight(0);
+        button.setMinimumHeight(0);
+        button.setStateListAnimator(null);
+        button.setText(text);
+        button.setTextSize(13.5f);
+        button.setLetterSpacing(0.03f);
+        button.setAllCaps(false);
+        button.setPadding(dp(8), dp(4), dp(8), dp(4));
+        return button;
+    }
+
+    private Button chipButton(String text) {
+        Button button = new Button(this);
+        button.setMinHeight(dp(29));
+        button.setMinimumHeight(dp(29));
+        button.setMinWidth(0);
+        button.setMinimumWidth(0);
+        button.setStateListAnimator(null);
+        button.setText(text);
+        button.setTextSize(12);
+        button.setAllCaps(false);
+        button.setPadding(dp(12), dp(4), dp(12), dp(4));
+        return button;
+    }
+
+    private void addChip(LinearLayout row, Button chip, boolean marginStart) {
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-2, -2);
+        if (marginStart) params.setMarginStart(dp(6));
+        row.addView(chip, params);
+    }
+
+    private void styleChip(Button chip, boolean selected) {
+        chip.setBackground(ripple(selected ? INK : STONE, 15, 0));
+        chip.setTextColor(selected ? Color.WHITE : INK_SECONDARY);
+        chip.setTypeface(Typeface.create(selected ? "sans-serif-medium" : "sans-serif", Typeface.NORMAL));
+    }
+
+    private GradientDrawable circleCheck(boolean checked) {
+        GradientDrawable drawable = new GradientDrawable();
+        drawable.setShape(GradientDrawable.OVAL);
+        if (checked) {
+            drawable.setColor(INK);
+        } else {
+            drawable.setColor(CARD);
+            drawable.setStroke(Math.max(2, dp(1.5f)), RING_CHECK);
+        }
+        return drawable;
+    }
+
+    private RippleDrawable ripple(int fill, int radius, int border) {
+        return new RippleDrawable(ColorStateList.valueOf(0x161c1b1a), surface(fill, radius, border), null);
+    }
+
+    private GradientDrawable surface(int fill, int radius, int border) {
+        GradientDrawable drawable = new GradientDrawable();
+        drawable.setColor(fill);
+        drawable.setCornerRadius(dp(radius));
+        if (border != 0) drawable.setStroke(dp(1), border);
+        return drawable;
+    }
+
+    private void add(LinearLayout host, View view, int height, int gap) {
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, height < 0 ? height : dp(height));
+        params.topMargin = dp(gap);
+        host.addView(view, params);
+    }
+
+    private int dp(float value) {
+        return Math.round(getResources().getDisplayMetrics().density * value);
+    }
+}
