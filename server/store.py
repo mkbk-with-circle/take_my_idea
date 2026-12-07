@@ -60,6 +60,18 @@ CREATE TABLE IF NOT EXISTS agy_runs (
     tokens INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS agy_runs_started ON agy_runs(started_at);
+CREATE TABLE IF NOT EXISTS transcript_notes (
+    id INTEGER PRIMARY KEY,
+    capture_id INTEGER NOT NULL REFERENCES captures(id),
+    time_range TEXT NOT NULL,
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    key_points TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    deleted INTEGER NOT NULL DEFAULT 0 CHECK(deleted IN (0,1))
+);
+CREATE INDEX IF NOT EXISTS transcript_notes_order ON transcript_notes(deleted, created_at DESC, id DESC);
 """
 
 ITEM_SELECT = """SELECT i.id,i.kind,i.title,i.details,i.resolved,c.received_at,
@@ -94,6 +106,10 @@ class Store:
                 db.execute("ALTER TABLE captures ADD COLUMN priority INTEGER NOT NULL DEFAULT 0")
             if "processing_since" not in capture_columns:
                 db.execute("ALTER TABLE captures ADD COLUMN processing_since REAL NOT NULL DEFAULT 0")
+            if "mode" not in capture_columns:
+                db.execute("ALTER TABLE captures ADD COLUMN mode TEXT NOT NULL DEFAULT 'todo'")
+            if "time_range" not in capture_columns:
+                db.execute("ALTER TABLE captures ADD COLUMN time_range TEXT NOT NULL DEFAULT ''")
             item_columns = {row["name"] for row in db.execute("PRAGMA table_info(items)")}
             if "updated_at" not in item_columns:
                 db.execute("ALTER TABLE items ADD COLUMN updated_at REAL NOT NULL DEFAULT 0")
@@ -149,29 +165,30 @@ class Store:
         row = db.execute(f"{ITEM_SELECT} WHERE i.id=?", (item_id,)).fetchone()
         return dict(row) if row else None
 
-    def capture(self, request_id, text):
+    def capture(self, request_id, text, mode="todo", time_range=""):
         with self.connection() as db:
             db.execute(
-                """INSERT INTO captures(request_id,text,received_at,state) VALUES(?,?,?,'queued')
+                """INSERT INTO captures(request_id,text,received_at,state,mode,time_range) VALUES(?,?,?,'queued',?,?)
                    ON CONFLICT(request_id) DO NOTHING""",
-                (request_id, text, time.time()),
+                (request_id, text, time.time(), mode, time_range),
             )
             return dict(db.execute("SELECT * FROM captures WHERE request_id=?", (request_id,)).fetchone())
 
     def capture_status(self, capture_id):
         with self.connection() as db:
             row = db.execute(
-                """SELECT c.id,c.state,c.error,
+                """SELECT c.id,c.state,c.error,c.mode,
                           (SELECT count(*) FROM items i WHERE i.capture_id=c.id AND i.deleted=0) AS created_count,
                           (SELECT count(*) FROM item_mentions m
                            JOIN items i ON i.id=m.item_id
-                           WHERE m.capture_id=c.id AND i.deleted=0) AS reused_count
+                           WHERE m.capture_id=c.id AND i.deleted=0) AS reused_count,
+                          (SELECT count(*) FROM transcript_notes n WHERE n.capture_id=c.id AND n.deleted=0) AS note_count
                    FROM captures c WHERE c.id=?""", (capture_id,)
             ).fetchone()
             if row is None:
                 return None
             result = dict(row)
-            result["count"] = result["created_count"] + result["reused_count"]
+            result["count"] = result["created_count"] + result["reused_count"] + result["note_count"]
             return result
 
     def outstanding(self):
@@ -179,7 +196,7 @@ class Store:
             db.execute("BEGIN")
             captures = [dict(row) for row in db.execute(
                 """SELECT id,text,received_at,state,error FROM captures
-                   WHERE state!='done' ORDER BY received_at DESC,id DESC"""
+                   WHERE mode='todo' AND state!='done' ORDER BY received_at DESC,id DESC"""
             )]
             revision = self._sync_version(db)
             return {"captures": captures, "revision": revision}
@@ -200,7 +217,7 @@ class Store:
                 )]
             captures = [dict(row) for row in db.execute(
                 """SELECT id,text,received_at,state,error FROM captures
-                   WHERE state!='done' ORDER BY received_at DESC,id DESC"""
+                   WHERE mode='todo' AND state!='done' ORDER BY received_at DESC,id DESC"""
             )]
             return {
                 "sync_version": version,
@@ -215,7 +232,7 @@ class Store:
                 """UPDATE captures SET state='processing',attempts=attempts+1,error=NULL
                    WHERE id=(SELECT id FROM captures WHERE state='queued' AND available_at<=?
                              ORDER BY id LIMIT 1)
-                   RETURNING id,text,received_at,attempts""",
+                   RETURNING id,text,received_at,attempts,mode,time_range""",
                 (time.time(),),
             ).fetchone()
             return dict(row) if row else None
@@ -233,7 +250,7 @@ class Store:
                    WHERE id=(SELECT id FROM captures
                              WHERE state='queued' AND available_at<=? AND received_at<=?
                              ORDER BY id LIMIT 1)
-                   RETURNING id,text,received_at,attempts""",
+                   RETURNING id,text,received_at,attempts,mode,time_range""",
                 (now, now, now - min_age),
             ).fetchone()
             return dict(row) if row else None
@@ -244,7 +261,7 @@ class Store:
             row = db.execute(
                 """UPDATE captures SET state='processing',attempts=attempts+1,error=NULL,processing_since=?
                    WHERE id=? AND state IN ('queued','processing')
-                   RETURNING id,text,received_at,attempts""",
+                   RETURNING id,text,received_at,attempts,mode,time_range""",
                 (now, capture_id),
             ).fetchone()
             return dict(row) if row else None
@@ -280,21 +297,27 @@ class Store:
             if calls >= max_calls or tokens >= max_tokens:
                 return None
             rows = [dict(row) for row in db.execute(
-                """SELECT id,text,received_at,priority FROM captures
+                """SELECT id,text,received_at,priority,mode,time_range FROM captures
                    WHERE state='queued' AND available_at<=?
                    ORDER BY priority DESC,id LIMIT 8""", (now,)
             )]
             automatic = now >= state["next_automatic"]
             if not rows or not (automatic or rows[0]["priority"]):
                 return None
-            # Bound the input, even if all eight records are at the capture length limit.
-            claims, length = [], 0
-            for row in rows:
-                length += len(row["text"])
-                if length > 10000:
-                    break
-                claims.append(row)
-            claims.sort(key=lambda row: row["id"])
+            target_mode = rows[0]["mode"]
+            if target_mode == "note":
+                claims = [rows[0]]
+            else:
+                # Bound the input, even if all eight records are at the capture length limit.
+                claims, length = [], 0
+                for row in rows:
+                    if row["mode"] != target_mode:
+                        continue
+                    length += len(row["text"])
+                    if length > 10000 and claims:
+                        break
+                    claims.append(row)
+                claims.sort(key=lambda row: row["id"])
             db.executemany(
                 "UPDATE captures SET state='processing',attempts=attempts+1,error=NULL,processing_since=? WHERE id=?",
                 [(now, row["id"]) for row in claims],
@@ -538,3 +561,60 @@ class Store:
     def revoke_session(self, token_hash):
         with self.connection() as db:
             db.execute("DELETE FROM sessions WHERE token_hash=?", (token_hash,))
+
+    def complete_note(self, capture_id, note):
+        now = time.time()
+        key_points_json = __import__("json").dumps(note["key_points"], ensure_ascii=False)
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            state = db.execute("SELECT state,received_at FROM captures WHERE id=?", (capture_id,)).fetchone()
+            if state is None or state["state"] != "processing":
+                return None
+            cur = db.execute(
+                """INSERT INTO transcript_notes(capture_id,time_range,title,summary,key_points,created_at,updated_at,deleted)
+                   VALUES(?,?,?,?,?,?,?,0)""",
+                (capture_id, note["time_range"], note["title"], note["summary"], key_points_json,
+                 state["received_at"], now),
+            )
+            db.execute("UPDATE captures SET state='done',error=NULL,priority=0,processing_since=0 WHERE id=?", (capture_id,))
+            return cur.lastrowid
+
+    def list_notes(self, limit=100):
+        import json
+        with self.connection() as db:
+            db.execute("BEGIN")
+            notes = []
+            for row in db.execute(
+                """SELECT id,capture_id,time_range,title,summary,key_points,created_at,updated_at
+                   FROM transcript_notes WHERE deleted=0
+                   ORDER BY created_at DESC,id DESC LIMIT ?""",
+                (limit,),
+            ):
+                item = dict(row)
+                try:
+                    item["key_points"] = json.loads(item["key_points"])
+                except ValueError:
+                    item["key_points"] = []
+                notes.append(item)
+            pending = [dict(row) for row in db.execute(
+                """SELECT id,text,received_at,state,error,time_range FROM captures
+                   WHERE mode='note' AND state!='done' ORDER BY received_at DESC,id DESC"""
+            )]
+            return {"notes": notes, "pending_notes": pending}
+
+    def delete_note(self, note_id):
+        with self.connection() as db:
+            return db.execute(
+                "UPDATE transcript_notes SET deleted=1,updated_at=? WHERE id=? AND deleted=0",
+                (time.time(), note_id),
+            ).rowcount > 0
+
+    def note_source(self, note_id):
+        with self.connection() as db:
+            row = db.execute(
+                """SELECT c.id,c.text,c.received_at,n.time_range,n.title
+                   FROM transcript_notes n JOIN captures c ON c.id=n.capture_id
+                   WHERE n.id=? AND n.deleted=0""",
+                (note_id,),
+            ).fetchone()
+            return dict(row) if row else None

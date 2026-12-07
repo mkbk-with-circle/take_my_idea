@@ -21,8 +21,8 @@ final class LocalSpeech {
         SileroVadModelConfig silero = new SileroVadModelConfig();
         silero.setModel("silero_vad.onnx");
         silero.setWindowSize(FRAME_SAMPLES);
-        silero.setMinSilenceDuration(0.45f);
-        silero.setMaxSpeechDuration(18.0f);
+        silero.setMinSilenceDuration(0.35f);
+        silero.setMaxSpeechDuration(10.0f);
         VadModelConfig config = new VadModelConfig();
         config.setSileroVadModelConfig(silero);
         config.setSampleRate(SAMPLE_RATE);

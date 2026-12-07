@@ -551,6 +551,85 @@ class FlowTest(unittest.TestCase):
         finally:
             self.server = old
 
+    def test_transcript_notes_separate_from_todos_and_remote_flow(self):
+        api_key = "A" * 43
+        worker_key = "W" * 43
+        ndb = self.db_path.parent / "notes.sqlite3"
+        nstore = Store(ndb)
+        nworker = RemoteWorker(nstore, interval=1, daily_calls=5, daily_tokens=50000, stale_after=60)
+        with patch("socketserver.TCPServer.server_bind"), patch("socketserver.TCPServer.server_activate"):
+            nserver = AppServer(
+                ("127.0.0.1", 0), nstore, ORIGIN, "", None,
+                api_key=api_key, worker=nworker, worker_key=worker_key,
+            )
+        nserver.worker.start()
+        self.addCleanup(nserver.server_close)
+        self.addCleanup(nserver.worker.join, 5)
+        self.addCleanup(nserver.worker.stop)
+        old = self.server
+        self.server = nserver
+        try:
+            phone = {"Authorization": "Bearer " + api_key}
+            mac = {"Authorization": "Bearer " + worker_key}
+            # Submit ambient transcript note
+            status, _, cap = self.request("POST", "/api/notes/organize", {
+                "request_id": "note-request-000001",
+                "time_range": "2026-12-07 22:10–22:25",
+                "text": "[22:10:05] 讨论新实验方案，batch size 拟定 64 和 128。\n[22:24:30] 结论先在 H100 跑三轮对比吞吐。",
+            }, **phone)
+            self.assertEqual(status, 202)
+            # Todo sync MUST NOT include note captures in pending_captures or items!
+            todo_sync = self.request("GET", "/api/sync?since=0", **phone)[2]
+            self.assertEqual(todo_sync["items"], [])
+            self.assertEqual(todo_sync["pending_captures"], [])
+            # Notes list shows it in pending_notes
+            notes_before = self.request("GET", "/api/notes", **phone)[2]
+            self.assertEqual(len(notes_before["pending_notes"]), 1)
+            self.assertEqual(notes_before["notes"], [])
+
+            # Remote worker claims note batch
+            batch = self.request("POST", "/api/worker/claim", {}, **mac)[2]["batch"]
+            self.assertEqual(batch["mode"], "note")
+            self.assertEqual(len(batch["claims"]), 1)
+
+            # Remote worker posts rich key-points note back
+            status, _, done = self.request("POST", "/api/worker/complete", {
+                "mode": "note",
+                "run_id": batch["run_id"],
+                "claims": batch["claims"],
+                "candidates": [],
+                "tokens": 1800,
+                "output": {
+                    "time_range": "2026-12-07 22:10–22:25",
+                    "title": "H100 实验方案讨论纪要",
+                    "summary": "讨论了新实验的 batch size 设置与对比计划，明确先在 H100 上完成三轮吞吐测试。",
+                    "key_points": [
+                        "[22:10] 实验参数初步确定：batch size 拟定对比 64 与 128 两组配置。",
+                        "[22:24] 执行结论：优先在 H100 上跑满三轮对比吞吐量数据，确认稳定性后再扩展。",
+                    ],
+                },
+            }, **mac)
+            self.assertEqual(status, 200)
+            self.assertTrue(done["ok"])
+
+            # Verify note appears under /api/notes while /api/sync (todos) stays completely empty!
+            todo_after = self.request("GET", "/api/sync?since=0", **phone)[2]
+            self.assertEqual(todo_after["items"], [])
+            notes_after = self.request("GET", "/api/notes", **phone)[2]
+            self.assertEqual(notes_after["pending_notes"], [])
+            self.assertEqual(len(notes_after["notes"]), 1)
+            note = notes_after["notes"][0]
+            self.assertEqual(note["time_range"], "2026-12-07 22:10–22:25")
+            self.assertEqual(len(note["key_points"]), 2)
+
+            # Source retrieval and deletion work
+            src = self.request("GET", f"/api/notes/{note['id']}/source", **phone)[2]
+            self.assertIn("batch size", src["text"])
+            self.assertEqual(self.request("POST", f"/api/notes/{note['id']}/delete", {}, **phone)[0], 200)
+            self.assertEqual(self.request("GET", "/api/notes", **phone)[2]["notes"], [])
+        finally:
+            self.server = old
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

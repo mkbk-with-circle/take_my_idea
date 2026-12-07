@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from organizer import OrganizerError, PROMPT, Worker, validate_items
+from organizer import NOTE_PROMPT, NOTE_SCHEMA, OrganizerError, PROMPT, Worker, validate_items, validate_note
 from store import HistoryChanged
 
 
@@ -165,6 +165,65 @@ class Antigravity:
                 output = None
         return tokens, session, output, 0
 
+    def run_note(self, claim):
+        ts = datetime.fromtimestamp(claim["received_at"], SHANGHAI)
+        fallback_tr = (claim.get("time_range") or "").strip() or ts.strftime("%Y-%m-%d %H:%M")
+        record = {
+            "record": claim["text"],
+            "received_at": ts.isoformat(),
+            "time_range": fallback_tr,
+        }
+        prompt = NOTE_PROMPT + "\n\n无需运行工具、读取文件或访问网页，仅输出符合 schema 的 JSON。\n" + json.dumps(record, ensure_ascii=False)
+        args = [self.executable, "--input-format", "stream-json", "--output-format", "stream-json",
+                "--json-schema", json.dumps(NOTE_SCHEMA), "--model", self.model,
+                "--effort", self.effort, "--disable-slash-commands", "--print-timeout", "75s", "--sandbox"]
+        inherited = ("PATH", "LANG", "LC_ALL", "USER", "LOGNAME", "TMPDIR",
+                     "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
+                     "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR")
+        env = {key: os.environ[key] for key in inherited if key in os.environ}
+        env["HOME"] = str(self.home)
+        event = json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False)
+        try:
+            result = subprocess.run(args, input=event + "\n", capture_output=True, encoding="utf-8",
+                                    timeout=85, cwd=self.workdir, env=env)
+        except subprocess.TimeoutExpired:
+            raise OrganizerError("Gemini 整理纪要超时，原文已保留。") from None
+        except OSError:
+            raise OrganizerError("无法启动 Antigravity CLI，请检查服务配置。") from None
+        terminal = {}
+        for line in reversed(result.stdout.splitlines()):
+            try:
+                candidate = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(candidate, dict) and candidate.get("event") == "result":
+                payload = candidate.get("result")
+                terminal = payload if isinstance(payload, dict) else candidate
+                break
+        usage = terminal.get("usage")
+        tokens = usage.get("total_tokens") if isinstance(usage, dict) else 0
+        tokens = tokens if type(tokens) is int and tokens >= 0 else 0
+        if result.returncode or terminal.get("status") != "SUCCESS":
+            error = (str(terminal.get("error", "")) + " " + result.stderr).lower()
+            limited = re.search(r"quota|resource.exhausted|rate.limit|\b429\b", error)
+            if limited:
+                delay = 7 * 86400 if "weekly" in error else 5 * 3600
+                return tokens, None, delay
+            if re.search(r"authenticat|sign.in|unauthori[sz]ed|\b401\b", error):
+                raise OrganizerError("Antigravity CLI 需要重新登录。")
+            if re.search(r"location is not supported|failed_precondition", error):
+                raise OrganizerError("Gemini 当前出口地区受限，请切换节点后重试。")
+            if re.search(r"timed?\s*out|connection|network|reset by peer|refused|eof|\b50[234]\b", error):
+                return tokens, None, 60
+            raise OrganizerError("Gemini 整理纪要失败，请检查 CLI 登录和模型配置。")
+        output = terminal.get("structured_output")
+        if output is None and isinstance(terminal.get("response"), str):
+            try:
+                output = json.loads(terminal["response"])
+            except ValueError:
+                output = None
+        return tokens, output, 0
+
 
 class BatchWorker(Worker):
     def __init__(self, store, organizer, interval, daily_calls, daily_tokens):
@@ -189,6 +248,28 @@ class BatchWorker(Worker):
             self.process_batch(claims, conversation, run)
 
     def process_batch(self, claims, conversation, run):
+        if claims and claims[0].get("mode") == "note":
+            claim = claims[0]
+            try:
+                tokens, output, backoff = self.organizer.run_note(claim)
+                self.store.record_agy_usage(run, tokens)
+                if backoff:
+                    self.store.defer_batch(claims, time.time() + backoff, "Gemini 额度暂不可用，已保留原文。")
+                    return
+                ts = datetime.fromtimestamp(claim["received_at"], SHANGHAI).strftime("%Y-%m-%d %H:%M")
+                note = validate_note(output, claim.get("time_range") or ts)
+                self.store.complete_note(claim["id"], note)
+                logging.info("Gemini 已整理听写纪要 #%d，本批报告 %d tokens", claim["id"], tokens)
+                return
+            except OrganizerError as exc:
+                message = str(exc)
+            except (TypeError, AttributeError, ValueError, KeyError, IndexError):
+                message = "Gemini 未返回有效纪要，原文已保留，可重试。"
+            except Exception:
+                logging.exception("Gemini 纪要 #%s 整理失败", run)
+                message = "服务器整理失败，原文已保留，可重试。"
+            self.store.fail(claim["id"], message)
+            return
         try:
             candidates = self.store.context("\n".join(row["text"] for row in claims), 8, 3)
             tokens, session, output, backoff = self.organizer.run_batch(claims, candidates, conversation)
@@ -217,14 +298,14 @@ class RemoteWorker(Worker):
     """Watchdog + optional SiliconFlow fallback when an external host (e.g. my_air Mac) pulls batches via /api/worker/*."""
 
     def __init__(self, store, interval, daily_calls, daily_tokens, stale_after=300,
-                 fallback_organize=None, fallback_after=180, fallback_on_error=True):
-        super().__init__(store, fallback_organize)
+                 fallback_organize=None, fallback_after=180, fallback_on_error=True, fallback_note=None):
+        super().__init__(store, fallback_organize, organize_note=fallback_note)
         self.interval = interval
         self.daily_calls = daily_calls
         self.daily_tokens = daily_tokens
         self.stale_after = stale_after
         self.fallback_after = fallback_after
-        self.fallback_on_error = bool(fallback_on_error and fallback_organize is not None)
+        self.fallback_on_error = bool(fallback_on_error and (fallback_organize is not None or fallback_note is not None))
         self.last_poll_at = 0.0
         self._fallback_ids = []
         self._lock = __import__("threading").Lock()
@@ -247,6 +328,24 @@ class RemoteWorker(Worker):
         return True
 
     def _run_fallback_claim(self, claim):
+        if claim.get("mode") == "note":
+            if self.organize_note is None:
+                self.store.fail(claim["id"], "远端 Gemini 暂不可用，且未配置备用纪要整理通道。")
+                return
+            try:
+                note = self.organize_note(claim["text"], claim["received_at"], claim.get("time_range", ""))
+            except OrganizerError as exc:
+                self.store.fail(claim["id"], f"远端 Gemini 暂不可用，备用整理失败：{exc}")
+            except Exception:
+                logging.exception("备用听写纪要整理失败，记录 ID %s", claim["id"])
+                self.store.fail(claim["id"], "远端与备用整理均暂不可用，原文已保留，可重试。")
+            else:
+                self.store.complete_note(claim["id"], note)
+                logging.warning("远端节点离线或异常，已通过备用通道完成听写纪要 #%s", claim["id"])
+            return
+        if self.organize is None:
+            self.store.fail(claim["id"], "远端 Gemini 暂不可用，原文已保留，可重试。")
+            return
         try:
             candidates = self.store.context(claim["text"])
             items = self.organize(claim["text"], claim["received_at"], candidates)

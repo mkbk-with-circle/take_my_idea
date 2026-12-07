@@ -22,7 +22,7 @@ from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
 from antigravity import Antigravity, BatchWorker, RemoteWorker, SESSION_ID, validate_batch
-from organizer import MODEL, Worker, siliconflow
+from organizer import MODEL, Worker, siliconflow, siliconflow_note, validate_note
 from store import HistoryChanged, Store
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -110,7 +110,7 @@ def parse_since(query):
 class AppServer(ThreadingHTTPServer):
     request_queue_size = 32
 
-    def __init__(self, address, store, origin, password, organize, api_key="", worker=None, worker_key=""):
+    def __init__(self, address, store, origin, password, organize, api_key="", worker=None, worker_key="", organize_note=None):
         super().__init__(address, Handler)
         self.store = store
         self.origin = origin
@@ -133,7 +133,7 @@ class AppServer(ThreadingHTTPServer):
             self.digest = None
         self.login_attempts = deque()
         self.login_lock = threading.Lock()
-        self.worker = worker if worker is not None else Worker(store, organize)
+        self.worker = worker if worker is not None else Worker(store, organize, organize_note=organize_note)
 
     def get_request(self):
         connection, address = super().get_request()
@@ -184,7 +184,7 @@ class Handler(BaseHTTPRequestHandler):
             raise APIError(415, "请求必须使用 JSON。")
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if not 1 <= length <= 131072:
+            if not 1 <= length <= 262144:
                 raise APIError(413, "请求大小超限。")
             value = json.loads(self.rfile.read(length))
             if not isinstance(value, dict):
@@ -279,20 +279,23 @@ class Handler(BaseHTTPRequestHandler):
             if batch is None:
                 return self.respond(200, {"batch": None})
             claims, conversation, run_id = batch
-            candidates = store.context("\n".join(row["text"] for row in claims), 8, 3)
+            mode = claims[0].get("mode", "todo") if claims else "todo"
+            candidates = [] if mode == "note" else store.context("\n".join(row["text"] for row in claims), 8, 3)
             return self.respond(200, {
                 "batch": {
+                    "mode": mode,
                     "run_id": run_id,
                     "claims": claims,
                     "candidates": candidates,
-                    "conversation": conversation,
+                    "conversation": None if mode == "note" else conversation,
                 }
             })
         if path == "/api/worker/complete" and method == "POST":
             body = self.body()
+            mode = body.get("mode", "todo")
             run_id = body.get("run_id")
             claims = body.get("claims")
-            candidates = body.get("candidates")
+            candidates = body.get("candidates") or []
             output = body.get("output")
             tokens = body.get("tokens", 0)
             conversation = body.get("conversation")
@@ -302,7 +305,17 @@ class Handler(BaseHTTPRequestHandler):
                 raise APIError(400, "整理结果格式不正确。")
             if conversation is not None and (not isinstance(conversation, str) or not SESSION_ID.fullmatch(conversation)):
                 raise APIError(400, "会话编号格式不正确。")
-            store.record_agy_usage(run_id, tokens, conversation)
+            store.record_agy_usage(run_id, tokens, conversation if mode == "todo" else None)
+            if mode == "note":
+                claim = claims[0]
+                ts = datetime.fromtimestamp(claim["received_at"], SHANGHAI).strftime("%Y-%m-%d %H:%M")
+                try:
+                    note = validate_note(output, claim.get("time_range") or ts)
+                    store.complete_note(claim["id"], note)
+                except (TypeError, AttributeError, ValueError, KeyError, IndexError):
+                    store.fail(claim["id"], "Gemini 未返回有效纪要，原文已保留，可重试。")
+                    raise APIError(400, "纪要校验失败。") from None
+                return self.respond(200, {"ok": True, "completed": 1})
             try:
                 results = validate_batch(output, claims, candidates)
                 store.complete_batch(results, candidates)
@@ -377,6 +390,32 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/sync" and method == "GET":
             since = parse_since(url.query)
             return self.respond(200, dict(store.sync(since), batch_organizer=self._is_batch_mode()))
+        if path == "/api/notes" and method == "GET":
+            return self.respond(200, store.list_notes())
+        if path == "/api/notes/organize" and method == "POST":
+            body = self.body()
+            text = clean_text(body.get("text"), "听写原文", 12000)
+            request_id = body.get("request_id")
+            if not isinstance(request_id, str) or not REQUEST_PATTERN.fullmatch(request_id):
+                raise APIError(400, "请求编号无效。")
+            time_range = clean_text(body.get("time_range", ""), "时间范围", 120, allow_empty=True)
+            row = store.capture(request_id, text, mode="note", time_range=time_range)
+            if row["text"] != text or row.get("mode", "todo") != "note":
+                raise APIError(409, "请求编号已用于另一段文字。")
+            self.server.worker.wake.set()
+            return self.respond(202, store.capture_status(row["id"]))
+        note_match = re.fullmatch(r"/api/notes/([1-9][0-9]{0,17})(/delete|/source)", path)
+        if note_match:
+            note_id = int(note_match[1])
+            if method == "POST" and note_match[2] == "/delete":
+                if not store.delete_note(note_id):
+                    raise APIError(404, "该纪要不存在。")
+                return self.respond(200, {"ok": True, "id": note_id})
+            if method == "GET" and note_match[2] == "/source":
+                src = store.note_source(note_id)
+                if src is None:
+                    raise APIError(404, "该纪要不存在。")
+                return self.respond(200, src)
         if path == "/api/captures" and method == "POST":
             body = self.body()
             text = clean_text(body.get("text"), "原文", 4000)
@@ -533,6 +572,7 @@ def run():
                 parser.error(f"Antigravity CLI 配置无效：{exc}")
             worker = BatchWorker(store, cli, interval, daily_calls, daily_tokens)
             organize = None
+            organize_note = None
         elif provider == "remote":
             try:
                 interval = int(os.environ.get("TODO_AGY_BATCH_INTERVAL", "1"))
@@ -546,9 +586,12 @@ def run():
                 parser.error(f"远端整理模式配置无效：{exc}")
             sf_key = os.environ.get("SILICONFLOW_API_KEY", "").strip()
             fallback_organize = None
+            fallback_note = None
             if sf_key and fallback_after > 0:
                 base_url = os.environ.get("SILICONFLOW_BASE_URL", "https://api.siliconflow.cn/v1").rstrip("/")
-                fallback_organize = siliconflow(sf_key, base_url, os.environ.get("SILICONFLOW_MODEL", MODEL))
+                sf_model = os.environ.get("SILICONFLOW_MODEL", MODEL)
+                fallback_organize = siliconflow(sf_key, base_url, sf_model)
+                fallback_note = siliconflow_note(sf_key, base_url, sf_model)
             fallback_on_error = os.environ.get("TODO_FALLBACK_ON_ERROR", "1").strip() not in ("0", "false", "False")
             worker = RemoteWorker(
                 store, interval, daily_calls, daily_tokens,
@@ -556,18 +599,23 @@ def run():
                 fallback_organize=fallback_organize,
                 fallback_after=fallback_after,
                 fallback_on_error=fallback_on_error,
+                fallback_note=fallback_note,
             )
             organize = None
+            organize_note = None
         elif provider == "siliconflow":
             key = os.environ.get("SILICONFLOW_API_KEY")
             base_url = os.environ.get("SILICONFLOW_BASE_URL", "https://api.siliconflow.cn/v1").rstrip("/")
-            organize = siliconflow(key, base_url, os.environ.get("SILICONFLOW_MODEL", MODEL))
+            sf_model = os.environ.get("SILICONFLOW_MODEL", MODEL)
+            organize = siliconflow(key, base_url, sf_model)
+            organize_note = siliconflow_note(key, base_url, sf_model)
             worker = None
         else:
             parser.error("TODO_ORGANIZER 只能是 agy、remote 或 siliconflow")
         worker_key = os.environ.get("TODO_WORKER_KEY", "").strip()
         with AppServer(("127.0.0.1", int(os.environ.get("TODO_PORT", "8767"))),
-                       store, origin, password, organize, api_key=api_key, worker=worker, worker_key=worker_key) as server:
+                       store, origin, password, organize, api_key=api_key, worker=worker,
+                       worker_key=worker_key, organize_note=organize_note) as server:
             server.worker.start()
             logging.warning("随手待办服务已启动，监听 127.0.0.1:%s", server.server_port)
             try:

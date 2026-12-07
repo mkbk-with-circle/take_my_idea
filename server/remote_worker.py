@@ -66,13 +66,18 @@ def process_once(opener, origin, token, cli):
 
     run_id = batch["run_id"]
     claims = batch["claims"]
-    candidates = batch["candidates"]
+    candidates = batch.get("candidates") or []
     conversation = batch.get("conversation")
+    mode = batch.get("mode") or (claims[0].get("mode", "todo") if claims else "todo")
     claim_ids = [row["id"] for row in claims]
-    logging.info("认领批次 #%s（%d 条待整理记录）", run_id, len(claims))
+    logging.info("认领批次 #%s（mode=%s，%d 条待整理记录）", run_id, mode, len(claims))
 
     try:
-        tokens, session, output, backoff = cli.run_batch(claims, candidates, conversation)
+        if mode == "note":
+            tokens, output, backoff = cli.run_note(claims[0])
+            session = None
+        else:
+            tokens, session, output, backoff = cli.run_batch(claims, candidates, conversation)
     except OrganizerError as exc:
         logging.warning("批次 #%s 整理失败：%s", run_id, exc)
         api_post(opener, origin, "/api/worker/fail", token, {
@@ -105,15 +110,17 @@ def process_once(opener, origin, token, cli):
         }, retries=3)
         return True
 
-    api_post(opener, origin, "/api/worker/complete", token, {
+    complete_payload = {
+        "mode": mode,
         "run_id": run_id,
         "claims": claims,
         "candidates": candidates,
         "output": output if isinstance(output, dict) else {},
         "tokens": tokens,
         "conversation": session,
-    }, retries=3)
-    logging.info("批次 #%s 已完成回写（%d 条，%d tokens）", run_id, len(claims), tokens)
+    }
+    api_post(opener, origin, "/api/worker/complete", token, complete_payload, retries=3)
+    logging.info("批次 #%s 已完成回写（mode=%s，%d 条，%d tokens）", run_id, mode, len(claims), tokens)
     return True
 
 

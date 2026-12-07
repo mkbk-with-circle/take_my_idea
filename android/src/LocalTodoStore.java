@@ -14,7 +14,28 @@ import java.util.List;
 
 final class LocalTodoStore extends SQLiteOpenHelper {
     private static final String DB_NAME = "thought_todo_local.db";
-    private static final int DB_VERSION = 1;
+    private static final int DB_VERSION = 2;
+
+    static final class TranscriptNote {
+        final long id;
+        final long captureId;
+        final String timeRange;
+        final String title;
+        final String summary;
+        final List<String> keyPoints;
+        final double createdAt;
+
+        TranscriptNote(long id, long captureId, String timeRange, String title,
+                       String summary, List<String> keyPoints, double createdAt) {
+            this.id = id;
+            this.captureId = captureId;
+            this.timeRange = timeRange;
+            this.title = title;
+            this.summary = summary;
+            this.keyPoints = keyPoints;
+            this.createdAt = createdAt;
+        }
+    }
 
     static final class TodoItem {
         final long id;
@@ -95,10 +116,33 @@ final class LocalTodoStore extends SQLiteOpenHelper {
                 + "state TEXT NOT NULL,"
                 + "error TEXT NOT NULL"
                 + ")");
+        createNotesTables(db);
+    }
+
+    private static void createNotesTables(SQLiteDatabase db) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS transcript_notes ("
+                + "id INTEGER PRIMARY KEY,"
+                + "capture_id INTEGER NOT NULL,"
+                + "time_range TEXT NOT NULL,"
+                + "title TEXT NOT NULL,"
+                + "summary TEXT NOT NULL,"
+                + "key_points TEXT NOT NULL,"
+                + "created_at REAL NOT NULL"
+                + ")");
+        db.execSQL("CREATE TABLE IF NOT EXISTS pending_notes ("
+                + "id INTEGER PRIMARY KEY,"
+                + "text TEXT NOT NULL,"
+                + "received_at REAL NOT NULL,"
+                + "state TEXT NOT NULL,"
+                + "error TEXT NOT NULL"
+                + ")");
     }
 
     @Override
     public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
+        if (oldVersion < 2) {
+            createNotesTables(db);
+        }
     }
 
     synchronized long getSyncVersion() {
@@ -268,6 +312,97 @@ final class LocalTodoStore extends SQLiteOpenHelper {
                         c.getDouble(2),
                         c.getString(3),
                         c.getString(4)
+                ));
+            }
+        }
+        return result;
+    }
+
+    synchronized void applyNotes(JSONObject payload) throws Exception {
+        JSONArray notes = payload.optJSONArray("notes");
+        JSONArray pending = payload.optJSONArray("pending_notes");
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            db.delete("transcript_notes", null, null);
+            if (notes != null) {
+                for (int i = 0; i < notes.length(); i++) {
+                    JSONObject row = notes.getJSONObject(i);
+                    ContentValues values = new ContentValues();
+                    values.put("id", row.getLong("id"));
+                    values.put("capture_id", row.optLong("capture_id", 0L));
+                    values.put("time_range", row.optString("time_range", ""));
+                    values.put("title", row.optString("title", ""));
+                    values.put("summary", row.optString("summary", ""));
+                    JSONArray kp = row.optJSONArray("key_points");
+                    values.put("key_points", kp != null ? kp.toString() : "[]");
+                    values.put("created_at", row.optDouble("created_at", 0.0));
+                    db.insertWithOnConflict("transcript_notes", null, values, SQLiteDatabase.CONFLICT_REPLACE);
+                }
+            }
+            db.delete("pending_notes", null, null);
+            if (pending != null) {
+                for (int i = 0; i < pending.length(); i++) {
+                    JSONObject cap = pending.getJSONObject(i);
+                    ContentValues values = new ContentValues();
+                    values.put("id", cap.getLong("id"));
+                    values.put("text", cap.optString("text", ""));
+                    values.put("received_at", cap.optDouble("received_at", 0.0));
+                    values.put("state", cap.optString("state", "queued"));
+                    values.put("error", cap.isNull("error") ? "" : cap.optString("error", ""));
+                    db.insertWithOnConflict("pending_notes", null, values, SQLiteDatabase.CONFLICT_REPLACE);
+                }
+            }
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    synchronized void deleteNote(long noteId) {
+        getWritableDatabase().delete("transcript_notes", "id=?", new String[]{String.valueOf(noteId)});
+    }
+
+    synchronized List<TranscriptNote> listNotes() {
+        List<TranscriptNote> result = new ArrayList<>();
+        SQLiteDatabase db = getReadableDatabase();
+        try (Cursor c = db.query(
+                "transcript_notes",
+                new String[]{"id", "capture_id", "time_range", "title", "summary", "key_points", "created_at"},
+                null, null, null, null,
+                "created_at DESC, id DESC"
+        )) {
+            while (c.moveToNext()) {
+                List<String> points = new ArrayList<>();
+                try {
+                    JSONArray arr = new JSONArray(c.getString(5));
+                    for (int i = 0; i < arr.length(); i++) {
+                        String p = arr.optString(i, "").trim();
+                        if (!p.isEmpty()) points.add(p);
+                    }
+                } catch (Exception ignored) {
+                }
+                result.add(new TranscriptNote(
+                        c.getLong(0), c.getLong(1), c.getString(2),
+                        c.getString(3), c.getString(4), points, c.getDouble(6)
+                ));
+            }
+        }
+        return result;
+    }
+
+    synchronized List<PendingCapture> listPendingNotes() {
+        List<PendingCapture> result = new ArrayList<>();
+        SQLiteDatabase db = getReadableDatabase();
+        try (Cursor c = db.query(
+                "pending_notes",
+                new String[]{"id", "text", "received_at", "state", "error"},
+                null, null, null, null,
+                "received_at DESC, id DESC"
+        )) {
+            while (c.moveToNext()) {
+                result.add(new PendingCapture(
+                        c.getLong(0), c.getString(1), c.getDouble(2), c.getString(3), c.getString(4)
                 ));
             }
         }
