@@ -7,6 +7,7 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
 import android.media.AudioFormat;
 import android.media.AudioRecord;
@@ -32,13 +33,19 @@ import java.util.concurrent.TimeUnit;
 
 public final class VoiceRecordingService extends Service {
     static final String STOP = "net.thoughttodo.app.STOP_VOICE";
+    static final String START_AMBIENT = "net.thoughttodo.app.START_AMBIENT";
+    private static final String PREF_AMBIENT_ON = "ambient_listening_on";
     private static final String CHANNEL = "voice_capture";
     private static final int NOTIFICATION = 76;
     private static final float[] END = new float[0];
-    static volatile boolean active, finishing;
+
+    static volatile boolean active, finishing, ambientMode;
     static volatile long startedAt;
     static volatile int writtenSegments;
+    static volatile long ambientVersion;
+    static volatile String ambientStatusText = "";
     static volatile String error;
+
     private volatile boolean stopping;
     private Thread captureThread;
 
@@ -47,65 +54,115 @@ public final class VoiceRecordingService extends Service {
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
+        SharedPreferences prefs = getSharedPreferences("thought_todo", MODE_PRIVATE);
         if (intent != null && STOP.equals(intent.getAction())) {
+            prefs.edit().putBoolean(PREF_AMBIENT_ON, false).apply();
             finishing = true;
             stopping = true;
-            if (captureThread == null) stopSelf();
+            if (captureThread == null) {
+                ambientMode = false;
+                active = false;
+                stopSelf();
+            }
             return START_NOT_STICKY;
         }
-        if (captureThread != null) return START_NOT_STICKY;
+
+        boolean wantAmbient = (intent != null && START_AMBIENT.equals(intent.getAction()))
+                || (intent == null && prefs.getBoolean(PREF_AMBIENT_ON, false));
+
+        if (captureThread != null) {
+            return ambientMode ? START_STICKY : START_NOT_STICKY;
+        }
 
         error = null;
+        ambientMode = wantAmbient;
+        if (wantAmbient) {
+            prefs.edit().putBoolean(PREF_AMBIENT_ON, true).apply();
+        }
         active = true;
         finishing = false;
+        stopping = false;
         startedAt = 0;
         writtenSegments = 0;
+        ambientStatusText = wantAmbient ? "正在启动常驻听写…" : "";
         try {
+            Notification notif = notification(wantAmbient, 0);
             if (Build.VERSION.SDK_INT >= 30) {
-                startForeground(NOTIFICATION, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+                startForeground(NOTIFICATION, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
             } else {
-                startForeground(NOTIFICATION, notification());
+                startForeground(NOTIFICATION, notif);
             }
-            captureThread = new Thread(this::record, "voice-recording");
+            captureThread = new Thread(() -> record(wantAmbient), wantAmbient ? "ambient-voice" : "voice-recording");
             captureThread.start();
         } catch (RuntimeException problem) {
             error = "无法启动麦克风。请检查录音权限。";
             active = false;
+            ambientMode = false;
+            prefs.edit().putBoolean(PREF_AMBIENT_ON, false).apply();
             stopSelf();
+            return START_NOT_STICKY;
         }
-        return START_NOT_STICKY;
+        return wantAmbient ? START_STICKY : START_NOT_STICKY;
     }
 
-    private Notification notification() {
+    private Notification notification(boolean ambient, int count) {
         NotificationManager manager = getSystemService(NotificationManager.class);
         manager.createNotificationChannel(new NotificationChannel(CHANNEL, "本机语音转写", NotificationManager.IMPORTANCE_LOW));
         Intent screen = new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
-        PendingIntent open = PendingIntent.getActivity(this, 0, screen, PendingIntent.FLAG_IMMUTABLE);
+        if (ambient) screen.putExtra("open_tab", 1);
+        PendingIntent open = PendingIntent.getActivity(this, ambient ? 2 : 0, screen, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         Intent stop = new Intent(this, VoiceRecordingService.class).setAction(STOP);
         PendingIntent end = PendingIntent.getService(this, 1, stop, PendingIntent.FLAG_IMMUTABLE);
+        String title = ambient ? "随手待办 · 常驻听写开启中" : "随手待办正在本机转写";
+        String text = ambient
+                ? (count > 0 ? "已实时记录 " + count + " 段 · 文字仅存本机" : "持续监听人声中 · 音频不保存")
+                : "音频不保存，完成后可编辑文字";
+        String actionLabel = ambient ? "关闭听写" : "结束录音";
         return new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(R.drawable.ic_mic)
-                .setContentTitle("随手待办正在本机转写")
-                .setContentText("音频不保存，完成后可编辑文字")
+                .setContentTitle(title)
+                .setContentText(text)
                 .setContentIntent(open)
-                .addAction(new Notification.Action.Builder(null, "结束录音", end).build())
+                .addAction(new Notification.Action.Builder(null, actionLabel, end).build())
                 .setOngoing(true)
                 .build();
     }
 
-    private void decode(BlockingQueue<float[]> segments) throws InterruptedException, IOException {
+    private void updateNotification(boolean ambient, int count) {
+        try {
+            NotificationManager manager = getSystemService(NotificationManager.class);
+            if (manager != null) manager.notify(NOTIFICATION, notification(ambient, count));
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    private void decode(BlockingQueue<float[]> segments, boolean ambient) throws InterruptedException, IOException {
         OfflineRecognizer recognizer = LocalSpeech.recognizer(getAssets());
         try {
-            try (BufferedWriter writer = VoiceFiles.newTranscript(this)) {
+            if (ambient) {
                 for (;;) {
                     float[] samples = segments.take();
                     if (samples == END) return;
                     String text = LocalSpeech.decode(recognizer, samples);
                     if (!text.isEmpty()) {
-                        if (writtenSegments > 0) writer.newLine();
-                        writer.write(text);
-                        writer.flush();
+                        VoiceFiles.appendAmbientLine(this, text);
                         writtenSegments++;
+                        ambientVersion++;
+                        updateNotification(true, writtenSegments);
+                    }
+                }
+            } else {
+                try (BufferedWriter writer = VoiceFiles.newTranscript(this)) {
+                    for (;;) {
+                        float[] samples = segments.take();
+                        if (samples == END) return;
+                        String text = LocalSpeech.decode(recognizer, samples);
+                        if (!text.isEmpty()) {
+                            if (writtenSegments > 0) writer.newLine();
+                            writer.write(text);
+                            writer.flush();
+                            writtenSegments++;
+                        }
                     }
                 }
             }
@@ -114,25 +171,26 @@ public final class VoiceRecordingService extends Service {
         }
     }
 
-    private static void enqueue(BlockingQueue<float[]> segments, float[] samples, FutureTask<Void> decoder)
+    private static void enqueue(BlockingQueue<float[]> segments, float[] samples, FutureTask<Void> decoder, boolean ambient)
             throws InterruptedException, ExecutionException {
         while (!decoder.isDone()) {
             if (segments.offer(samples, 200, TimeUnit.MILLISECONDS)) return;
+            if (ambient && samples != END) return; // Never crash long-running ambient mode on temporary backlog
         }
         decoder.get();
     }
 
-    private static void drain(Vad vad, BlockingQueue<float[]> segments, FutureTask<Void> decoder)
+    private static void drain(Vad vad, BlockingQueue<float[]> segments, FutureTask<Void> decoder, boolean ambient)
             throws InterruptedException, ExecutionException {
         while (!vad.empty()) {
             float[] samples = vad.front().getSamples();
             vad.pop();
-            if (samples.length > 0) enqueue(segments, samples, decoder);
+            if (samples.length > 0) enqueue(segments, samples, decoder, ambient);
         }
     }
 
     @SuppressLint("MissingPermission")
-    private void capture(Vad vad, BlockingQueue<float[]> segments, FutureTask<Void> decoder)
+    private void captureOnce(Vad vad, BlockingQueue<float[]> segments, FutureTask<Void> decoder, boolean ambient)
             throws IOException, InterruptedException, ExecutionException {
         int minimum = AudioRecord.getMinBufferSize(LocalSpeech.SAMPLE_RATE,
                 AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
@@ -146,7 +204,8 @@ public final class VoiceRecordingService extends Service {
             if (microphone.getState() != AudioRecord.STATE_INITIALIZED) throw new IOException("麦克风初始化失败");
             if (stopping) return;
             microphone.startRecording();
-            startedAt = SystemClock.elapsedRealtime();
+            if (startedAt == 0) startedAt = SystemClock.elapsedRealtime();
+            if (ambient) ambientStatusText = "持续监听中";
             while (!stopping) {
                 if (decoder.isDone()) decoder.get();
                 int count = microphone.read(pcm, filled, pcm.length - filled);
@@ -158,7 +217,7 @@ public final class VoiceRecordingService extends Service {
                 while (!vad.empty()) {
                     float[] samples = vad.front().getSamples();
                     if (samples.length > 0 && !segments.offer(samples, 200, TimeUnit.MILLISECONDS)) {
-                        throw new IOException("本机转写速度跟不上录音");
+                        if (!ambient) throw new IOException("本机转写速度跟不上录音");
                     }
                     vad.pop();
                 }
@@ -179,30 +238,47 @@ public final class VoiceRecordingService extends Service {
         }
     }
 
-    private void record() {
+    private void record(boolean ambient) {
         PowerManager power = getSystemService(PowerManager.class);
         PowerManager.WakeLock wake = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "thought-todo:voice");
         Vad vad = null;
-        BlockingQueue<float[]> segments = new ArrayBlockingQueue<>(6);
-        FutureTask<Void> decoder = new FutureTask<>(() -> { decode(segments); return null; });
+        BlockingQueue<float[]> segments = new ArrayBlockingQueue<>(ambient ? 16 : 6);
+        FutureTask<Void> decoder = new FutureTask<>(() -> { decode(segments, ambient); return null; });
         try {
             wake.acquire();
             vad = LocalSpeech.detector(getAssets());
             new Thread(decoder, "offline-asr").start();
             try {
-                capture(vad, segments, decoder);
+                if (!ambient) {
+                    captureOnce(vad, segments, decoder, false);
+                } else {
+                    while (!stopping) {
+                        try {
+                            captureOnce(vad, segments, decoder, true);
+                        } catch (IOException micInterrupted) {
+                            if (stopping) break;
+                            // Phone call or another app preempted the microphone; pause & retry automatically.
+                            ambientStatusText = "麦克风暂被占用，等待自动恢复…";
+                            vad.flush();
+                            drain(vad, segments, decoder, true);
+                            for (int i = 0; i < 12 && !stopping; i++) {
+                                Thread.sleep(250);
+                            }
+                        }
+                    }
+                }
             } finally {
                 finishing = true;
                 try {
                     vad.flush();
-                    drain(vad, segments, decoder);
+                    drain(vad, segments, decoder, ambient);
                 } finally {
-                    enqueue(segments, END, decoder);
+                    enqueue(segments, END, decoder, ambient);
                     decoder.get();
                 }
             }
         } catch (IOException | RuntimeException | ExecutionException | LinkageError problem) {
-            error = "本机录音或转写中断。已完成的文字保留在手机。";
+            error = ambient ? "常驻听写已中断，已转写的文字均保存在手机。" : "本机录音或转写中断。已完成的文字保留在手机。";
             android.util.Log.w("ThoughtTodoVoice", "Local capture failed", problem);
         } catch (InterruptedException problem) {
             Thread.currentThread().interrupt();
@@ -214,6 +290,8 @@ public final class VoiceRecordingService extends Service {
                 captureThread = null;
                 active = false;
                 finishing = false;
+                ambientMode = false;
+                ambientStatusText = "";
                 stopSelf();
             });
         }

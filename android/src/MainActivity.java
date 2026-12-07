@@ -78,9 +78,12 @@ public final class MainActivity extends Activity {
     private static final String VOICE_HINT = "轻点录音，本机离线转写";
     private static final int MIC_PERMISSION = 41;
     private static final int EXPORT_TRANSCRIPT = 42;
+    private static final int EXPORT_AMBIENT = 43;
+    private static final int MIC_PERMISSION_AMBIENT = 44;
     private static final int MAX_DRAFT = 4000;
     private static final int TAB_CAPTURE = 0;
-    private static final int TAB_LIST = 1;
+    private static final int TAB_AMBIENT = 1;
+    private static final int TAB_LIST = 2;
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService network = Executors.newSingleThreadExecutor();
@@ -93,9 +96,16 @@ public final class MainActivity extends Activity {
 
     // Navigation & shared header
     private TextView dateCaption;
-    private Button tabCapture, tabList;
-    private ScrollView capturePage, todoPage;
+    private Button tabCapture, tabAmbient, tabList;
+    private ScrollView capturePage, ambientPage, todoPage;
     private int activeTab = TAB_CAPTURE;
+
+    // Ambient real-time transcription tab views
+    private Button ambientToggleBtn, ambientDayBtn, ambientExportBtn, ambientSendBtn;
+    private TextView ambientStatus, ambientFileMeta, ambientTranscriptView;
+    private String selectedAmbientDay = "";
+    private long lastRenderedAmbientVersion = -1;
+    private long lastRenderedAmbientLength = -1;
 
     // Capture tab views
     private FrameLayout micHalo;
@@ -196,10 +206,13 @@ public final class MainActivity extends Activity {
         tabs.setBackground(surface(STONE, 20, 0));
         tabs.setPadding(dp(4), dp(4), dp(4), dp(4));
         tabCapture = tabButton("记录");
+        tabAmbient = tabButton("听写");
         tabList = tabButton("待办");
         tabCapture.setOnClickListener(v -> switchTab(TAB_CAPTURE));
+        tabAmbient.setOnClickListener(v -> switchTab(TAB_AMBIENT));
         tabList.setOnClickListener(v -> switchTab(TAB_LIST));
         tabs.addView(tabCapture, new LinearLayout.LayoutParams(0, dp(36), 1));
+        tabs.addView(tabAmbient, new LinearLayout.LayoutParams(0, dp(36), 1));
         tabs.addView(tabList, new LinearLayout.LayoutParams(0, dp(36), 1));
         add(topFrame, tabs, -2, 16);
 
@@ -208,14 +221,31 @@ public final class MainActivity extends Activity {
         root.addView(pages, new LinearLayout.LayoutParams(-1, 0, 1));
 
         capturePage = buildCapturePage(maxWidth);
+        ambientPage = buildAmbientPage(maxWidth);
         todoPage = buildTodoPage(maxWidth);
         pages.addView(capturePage, new FrameLayout.LayoutParams(-1, -1));
+        pages.addView(ambientPage, new FrameLayout.LayoutParams(-1, -1));
         pages.addView(todoPage, new FrameLayout.LayoutParams(-1, -1));
 
         setContentView(root);
-        switchTab(TAB_CAPTURE);
+        selectedAmbientDay = VoiceFiles.todayDateKey();
+        int initialTab = getIntent() != null ? getIntent().getIntExtra("open_tab", TAB_CAPTURE) : TAB_CAPTURE;
+        switchTab(initialTab == TAB_AMBIENT || initialTab == TAB_LIST ? initialTab : TAB_CAPTURE);
         renderLocalTodoList();
+        renderAmbientTranscript(true);
         updateControls();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (intent != null) {
+            int target = intent.getIntExtra("open_tab", -1);
+            if (target == TAB_CAPTURE || target == TAB_AMBIENT || target == TAB_LIST) {
+                switchTab(target);
+            }
+        }
     }
 
     private ScrollView buildCapturePage(int maxWidth) {
@@ -335,6 +365,82 @@ public final class MainActivity extends Activity {
         return scroll;
     }
 
+    private ScrollView buildAmbientPage(int maxWidth) {
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.setBackgroundColor(CANVAS);
+        scroll.setVerticalScrollBarEnabled(false);
+
+        FrameLayout canvas = new FrameLayout(this);
+        scroll.addView(canvas);
+        LinearLayout frame = column();
+        frame.setPadding(dp(22), dp(8), dp(22), dp(32));
+        canvas.addView(frame, new FrameLayout.LayoutParams(maxWidth, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL));
+
+        // Control card
+        LinearLayout controlCard = column();
+        controlCard.setBackground(surface(CARD, 24, HAIRLINE));
+        controlCard.setPadding(dp(20), dp(22), dp(20), dp(20));
+        add(frame, controlCard, -2, 4);
+
+        TextView heading = label("常驻实时听写", 16, INK);
+        heading.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        heading.setLetterSpacing(0.03f);
+        controlCard.addView(heading);
+
+        TextView subtitle = label("开启后在后台持续接收人声并实时离线转写，仅保存文字，不消耗外部额度。", 12.5f, INK_MUTED);
+        subtitle.setLineSpacing(dp(3), 1.0f);
+        add(controlCard, subtitle, -2, 6);
+
+        ambientToggleBtn = primaryButton("开启常驻听写");
+        ambientToggleBtn.setOnClickListener(v -> toggleAmbientVoice());
+        add(controlCard, ambientToggleBtn, -2, 16);
+
+        ambientStatus = label("当前未开启", 12.5f, INK_SECONDARY);
+        ambientStatus.setGravity(Gravity.CENTER);
+        add(controlCard, ambientStatus, -2, 10);
+
+        LinearLayout actions = new LinearLayout(this);
+        actions.setGravity(Gravity.CENTER_VERTICAL);
+        ambientDayBtn = pillButton("今日", false);
+        ambientDayBtn.setOnClickListener(v -> pickAmbientDay());
+        ambientExportBtn = pillButton("导出 TXT", false);
+        ambientExportBtn.setOnClickListener(v -> exportAmbientDay());
+        ambientSendBtn = pillButton("送去整理", true);
+        ambientSendBtn.setOnClickListener(v -> sendAmbientToDraft());
+
+        actions.addView(ambientDayBtn, new LinearLayout.LayoutParams(-2, -2));
+        LinearLayout.LayoutParams expParams = new LinearLayout.LayoutParams(-2, -2);
+        expParams.setMarginStart(dp(8));
+        actions.addView(ambientExportBtn, expParams);
+        View spacer = new View(this);
+        actions.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1));
+        actions.addView(ambientSendBtn, new LinearLayout.LayoutParams(-2, -2));
+        add(controlCard, actions, -2, 14);
+
+        // Live transcript stream card
+        LinearLayout logCard = column();
+        logCard.setBackground(surface(CARD, 22, HAIRLINE));
+        logCard.setPadding(dp(18), dp(16), dp(18), dp(18));
+        add(frame, logCard, -2, 14);
+
+        LinearLayout logHead = new LinearLayout(this);
+        logHead.setGravity(Gravity.CENTER_VERTICAL);
+        TextView logTitle = label("实时文字记录", 13, INK_SECONDARY);
+        logTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        logHead.addView(logTitle, new LinearLayout.LayoutParams(0, -2, 1));
+        ambientFileMeta = label("", 11.5f, INK_MUTED);
+        logHead.addView(ambientFileMeta, new LinearLayout.LayoutParams(-2, -2));
+        logCard.addView(logHead);
+
+        ambientTranscriptView = label("暂无听写记录。\n开启常驻听写后，识别到的每句话都会带时间戳实时显示在这里。", 14.5f, INK);
+        ambientTranscriptView.setLineSpacing(dp(5), 1.0f);
+        ambientTranscriptView.setTextIsSelectable(true);
+        add(logCard, ambientTranscriptView, -2, 10);
+
+        return scroll;
+    }
+
     private ScrollView buildTodoPage(int maxWidth) {
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
@@ -434,12 +540,17 @@ public final class MainActivity extends Activity {
     private void switchTab(int tab) {
         activeTab = tab;
         capturePage.setVisibility(tab == TAB_CAPTURE ? View.VISIBLE : View.GONE);
+        ambientPage.setVisibility(tab == TAB_AMBIENT ? View.VISIBLE : View.GONE);
         todoPage.setVisibility(tab == TAB_LIST ? View.VISIBLE : View.GONE);
         if (tab == TAB_LIST) {
             hideKeyboard();
             jumpListButton.setVisibility(View.GONE);
             renderLocalTodoList();
             syncLatest(true);
+        } else if (tab == TAB_AMBIENT) {
+            hideKeyboard();
+            main.removeCallbacks(pendingSyncRefresh);
+            renderAmbientTranscript(true);
         } else {
             main.removeCallbacks(pendingSyncRefresh);
         }
@@ -448,9 +559,12 @@ public final class MainActivity extends Activity {
 
     private void updateTabStyles() {
         LocalTodoStore.Counts counts = localStore.counts();
+        boolean ambientOn = VoiceRecordingService.active && VoiceRecordingService.ambientMode;
         tabCapture.setText("记录");
+        tabAmbient.setText(ambientOn ? "听写 · 开" : "听写");
         tabList.setText(counts.open > 0 ? "待办 · " + counts.open : "待办");
         styleTabButton(tabCapture, activeTab == TAB_CAPTURE);
+        styleTabButton(tabAmbient, activeTab == TAB_AMBIENT);
         styleTabButton(tabList, activeTab == TAB_LIST);
     }
 
@@ -1060,6 +1174,10 @@ public final class MainActivity extends Activity {
     }
 
     private void toggleVoice() {
+        if (VoiceRecordingService.active && VoiceRecordingService.ambientMode) {
+            voiceStatus.setText("常驻听写开启中，请在「听写」页关闭后再单次录音。");
+            return;
+        }
         if (VoiceRecordingService.active) {
             stopPressed = true;
             updateControls();
@@ -1086,6 +1204,135 @@ public final class MainActivity extends Activity {
         refreshVoice();
     }
 
+    private void toggleAmbientVoice() {
+        if (VoiceRecordingService.active && VoiceRecordingService.ambientMode) {
+            stopPressed = true;
+            updateControls();
+            startService(new Intent(this, VoiceRecordingService.class).setAction(VoiceRecordingService.STOP));
+        } else if (VoiceRecordingService.active) {
+            ambientStatus.setText("单次录音正在进行中，请先结束单次录音。");
+        } else if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, MIC_PERMISSION_AMBIENT);
+        } else {
+            startAmbientVoice();
+        }
+    }
+
+    private void startAmbientVoice() {
+        if (!visible || VoiceRecordingService.active) return;
+        hideKeyboard();
+        VoiceRecordingService.error = null;
+        selectedAmbientDay = VoiceFiles.todayDateKey();
+        voiceLaunchDeadline = SystemClock.elapsedRealtime() + 3000;
+        ending = true;
+        try {
+            Intent intent = new Intent(this, VoiceRecordingService.class).setAction(VoiceRecordingService.START_AMBIENT);
+            startForegroundService(intent);
+        } catch (RuntimeException error) {
+            voiceLaunchDeadline = 0;
+            VoiceRecordingService.error = "无法启动常驻听写，请检查麦克风权限。";
+        }
+        refreshVoice();
+    }
+
+    private void pickAmbientDay() {
+        List<File> files = VoiceFiles.listAmbientFiles(this);
+        String today = VoiceFiles.todayDateKey();
+        java.util.ArrayList<String> days = new java.util.ArrayList<>();
+        days.add(today);
+        for (File f : files) {
+            String key = f.getName().replace(".txt", "");
+            if (!days.contains(key)) days.add(key);
+        }
+        String[] labels = new String[days.size()];
+        for (int i = 0; i < days.size(); i++) {
+            labels[i] = days.get(i).equals(today) ? days.get(i) + "（今日）" : days.get(i);
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("选择听写日期")
+                .setItems(labels, (d, which) -> {
+                    selectedAmbientDay = days.get(which);
+                    renderAmbientTranscript(true);
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void renderAmbientTranscript(boolean force) {
+        if (ambientTranscriptView == null) return;
+        if (selectedAmbientDay == null || selectedAmbientDay.isEmpty()) {
+            selectedAmbientDay = VoiceFiles.todayDateKey();
+        }
+        String today = VoiceFiles.todayDateKey();
+        ambientDayBtn.setText(selectedAmbientDay.equals(today) ? "今日 · " + selectedAmbientDay.substring(5) : selectedAmbientDay);
+        File file = VoiceFiles.ambientFile(this, selectedAmbientDay);
+        long len = file.isFile() ? file.length() : 0;
+        if (!force && len == lastRenderedAmbientLength && VoiceRecordingService.ambientVersion == lastRenderedAmbientVersion) {
+            return;
+        }
+        lastRenderedAmbientLength = len;
+        lastRenderedAmbientVersion = VoiceRecordingService.ambientVersion;
+        if (len <= 0) {
+            ambientFileMeta.setText("0 字");
+            ambientTranscriptView.setText("暂无听写记录。\n开启常驻听写后，识别到的每句话都会带时间戳实时显示在这里。");
+            ambientTranscriptView.setTextColor(INK_MUTED);
+            return;
+        }
+        try {
+            String tail = VoiceFiles.readTailUtf8(file, 24 * 1024).trim();
+            long kb = Math.max(1, (len + 1023) / 1024);
+            ambientFileMeta.setText((len > 24 * 1024 ? "仅展示最新片段 · " : "") + kb + " KB");
+            ambientTranscriptView.setText(tail.isEmpty() ? "暂无文字内容。" : tail);
+            ambientTranscriptView.setTextColor(INK);
+        } catch (IOException e) {
+            ambientFileMeta.setText("读取失败");
+        }
+    }
+
+    private void sendAmbientToDraft() {
+        File file = VoiceFiles.ambientFile(this, selectedAmbientDay);
+        if (!file.isFile() || file.length() <= 0) {
+            ambientStatus.setText("当天还没有可整理的听写文字。");
+            return;
+        }
+        String offsetKey = "ambient_sent_offset_" + selectedAmbientDay;
+        long lastOffset = saved.getLong(offsetKey, 0);
+        long fileLen = file.length();
+        try {
+            String snippet = fileLen > lastOffset
+                    ? VoiceFiles.readFromByteOffset(file, lastOffset, MAX_DRAFT)
+                    : VoiceFiles.readTailUtf8(file, MAX_DRAFT * 2).trim();
+            if (snippet.length() > MAX_DRAFT) snippet = snippet.substring(snippet.length() - MAX_DRAFT);
+            if (snippet.isEmpty()) {
+                ambientStatus.setText("没有新的听写文字需要整理。");
+                return;
+            }
+            saved.edit().putLong(offsetKey, fileLen).putString("draft", snippet).apply();
+            draft.setText(snippet);
+            sendStatus.setText("已带入听写内容，确认无误后点击发送整理。");
+            switchTab(TAB_CAPTURE);
+        } catch (IOException e) {
+            ambientStatus.setText("读取听写文字失败。");
+        }
+    }
+
+    private void exportAmbientDay() {
+        File file = VoiceFiles.ambientFile(this, selectedAmbientDay);
+        if (!file.isFile() || file.length() <= 0) {
+            ambientStatus.setText("当天没有可导出的听写文件。");
+            return;
+        }
+        saved.edit().putString("ambient_export_day", selectedAmbientDay).apply();
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("text/plain")
+                .addCategory(Intent.CATEGORY_OPENABLE)
+                .putExtra(Intent.EXTRA_TITLE, "随手待办-听写-" + selectedAmbientDay + ".txt");
+        try {
+            startActivityForResult(intent, EXPORT_AMBIENT);
+        } catch (android.content.ActivityNotFoundException error) {
+            ambientStatus.setText("这台设备暂时无法打开文件保存界面。");
+        }
+    }
+
     private void hideKeyboard() {
         android.view.inputmethod.InputMethodManager imm =
                 (android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
@@ -1100,22 +1347,29 @@ public final class MainActivity extends Activity {
         if (code == MIC_PERMISSION) {
             if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) startVoice();
             else voiceStatus.setText("请在系统设置中允许麦克风权限，也可以直接打字。");
+        } else if (code == MIC_PERMISSION_AMBIENT) {
+            if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) startAmbientVoice();
+            else ambientStatus.setText("请在系统设置中允许麦克风权限后开启常驻听写。");
         }
     }
 
     private void refreshVoice() {
         main.removeCallbacks(voiceRefresh);
         if (!visible) return;
-        listening = VoiceRecordingService.active;
+        boolean serviceActive = VoiceRecordingService.active;
+        boolean ambientOn = serviceActive && VoiceRecordingService.ambientMode;
+        listening = serviceActive && !ambientOn;
         long now = SystemClock.elapsedRealtime();
-        if (listening || VoiceRecordingService.error != null) voiceLaunchDeadline = 0;
-        if (!listening) {
+        if (serviceActive || VoiceRecordingService.error != null) voiceLaunchDeadline = 0;
+        if (!serviceActive) {
             stopPressed = false;
             latestVoice = VoiceFiles.latestTranscript(this);
         }
         ending = VoiceRecordingService.finishing || (voiceLaunchDeadline > now);
         transcriptButton.setVisibility(!listening && latestVoice != null ? View.VISIBLE : View.GONE);
-        if (VoiceRecordingService.finishing || stopPressed) {
+        if (ambientOn) {
+            voiceStatus.setText("常驻听写运行中，可继续打字或前往「听写」页查看");
+        } else if (VoiceRecordingService.finishing || stopPressed) {
             voiceStatus.setText("正在完成转写…");
         } else if (listening && VoiceRecordingService.startedAt > 0) {
             long second = Math.max(0, (now - VoiceRecordingService.startedAt) / 1000);
@@ -1130,6 +1384,28 @@ public final class MainActivity extends Activity {
                     ? "未识别出语音" : "转写已完成，可直接编辑");
             else voiceStatus.setText(VOICE_HINT);
         }
+
+        // Update ambient page status and live transcript view
+        if (ambientStatus != null) {
+            if (ambientOn && (VoiceRecordingService.finishing || stopPressed)) {
+                ambientStatus.setText("正在收尾并保存最后一段文字…");
+            } else if (ambientOn && VoiceRecordingService.startedAt > 0) {
+                long sec = Math.max(0, (now - VoiceRecordingService.startedAt) / 1000);
+                String stateLabel = VoiceRecordingService.ambientStatusText.isEmpty() ? "持续监听中" : VoiceRecordingService.ambientStatusText;
+                ambientStatus.setText(String.format(Locale.ROOT, "%s · %02d:%02d:%02d · 已实时记录 %d 段",
+                        stateLabel, sec / 3600, sec / 60 % 60, sec % 60, VoiceRecordingService.writtenSegments));
+            } else if (ambientOn || (ending && activeTab == TAB_AMBIENT)) {
+                ambientStatus.setText("正在启动常驻听写…");
+            } else if (VoiceRecordingService.error != null && activeTab == TAB_AMBIENT) {
+                ambientStatus.setText(VoiceRecordingService.error);
+            } else {
+                ambientStatus.setText("当前未开启 · 开启后不关闭将一直监听人声并记录文字");
+            }
+            if (activeTab == TAB_AMBIENT) {
+                renderAmbientTranscript(false);
+            }
+        }
+        updateTabStyles();
         updateControls();
         main.postDelayed(voiceRefresh, 750);
     }
@@ -1212,23 +1488,39 @@ public final class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int code, int result, Intent data) {
         super.onActivityResult(code, result, data);
-        if (code != EXPORT_TRANSCRIPT || result != RESULT_OK || data == null || data.getData() == null) return;
-        String session = saved.getString("voice_export", "");
-        if (!session.matches("[0-9]+-[0-9a-f-]{36}")) return;
-        File file = new File(new File(new File(getFilesDir(), "voice"), session), "transcript.txt");
+        if (result != RESULT_OK || data == null || data.getData() == null) return;
+        File sourceFile;
+        boolean isAmbient = (code == EXPORT_AMBIENT);
+        if (code == EXPORT_TRANSCRIPT) {
+            String session = saved.getString("voice_export", "");
+            if (!session.matches("[0-9]+-[0-9a-f-]{36}")) return;
+            sourceFile = new File(new File(new File(getFilesDir(), "voice"), session), "transcript.txt");
+        } else if (isAmbient) {
+            String day = saved.getString("ambient_export_day", "");
+            if (!day.matches("[0-9]{4}-[0-9]{2}-[0-9]{2}")) return;
+            sourceFile = VoiceFiles.ambientFile(this, day);
+        } else {
+            return;
+        }
+        File file = sourceFile;
         Uri destination = data.getData();
         network.execute(() -> {
-            String feedback = "已导出完整转写。";
+            String feedback = isAmbient ? "已导出当天听写全文。" : "已导出完整转写。";
             try (FileInputStream input = new FileInputStream(file);
                  OutputStream output = getContentResolver().openOutputStream(destination, "w")) {
                 if (output == null) throw new IOException("无法写入目标文件");
                 byte[] bytes = new byte[8192];
                 for (int count; (count = input.read(bytes)) != -1; ) output.write(bytes, 0, count);
             } catch (IOException | SecurityException error) {
-                feedback = "导出失败，转写全文仍可查看。";
+                feedback = "导出失败，转写全文仍保留在手机。";
             }
             String message = feedback;
-            main.post(() -> { if (!isDestroyed()) sendStatus.setText(message); });
+            main.post(() -> {
+                if (!isDestroyed()) {
+                    if (isAmbient && ambientStatus != null) ambientStatus.setText(message);
+                    else sendStatus.setText(message);
+                }
+            });
         });
     }
 
@@ -1336,8 +1628,10 @@ public final class MainActivity extends Activity {
     }
 
     private void updateControls() {
-        mic.setEnabled(!ending && !sending && !stopPressed);
-        String recordingAction = stopPressed || VoiceRecordingService.finishing ? "完成转写"
+        boolean ambientOn = VoiceRecordingService.active && VoiceRecordingService.ambientMode;
+        mic.setEnabled(!ending && !sending && !stopPressed && !ambientOn);
+        String recordingAction = ambientOn ? "听写运行中"
+                : (stopPressed || VoiceRecordingService.finishing) ? "完成转写"
                 : listening ? "结束录音" : ending ? "准备中" : "开始录音";
         mic.setContentDescription(recordingAction);
         micCaption.setText(recordingAction);
@@ -1347,6 +1641,12 @@ public final class MainActivity extends Activity {
             mic.setBackground(ripple(listening ? REC_ACTIVE : INK, 36, 0));
             mic.setImageTintList(ColorStateList.valueOf(Color.WHITE));
             micHalo.setBackground(surface(listening ? REC_HALO : STONE, 45, 0));
+        }
+        if (ambientToggleBtn != null) {
+            ambientToggleBtn.setEnabled(!ending && !stopPressed && !listening);
+            ambientToggleBtn.setText(ambientOn ? "关闭常驻听写" : "开启常驻听写");
+            ambientToggleBtn.setBackground(ripple(ambientOn ? REC_ACTIVE : INK, 25, 0));
+            ambientToggleBtn.setTextColor(Color.WHITE);
         }
         draftCount.setText(draft.length() + " / " + MAX_DRAFT);
         String text = draft.getText().toString().trim();

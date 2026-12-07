@@ -10,6 +10,7 @@ from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
+from antigravity import Antigravity, BatchWorker, RemoteWorker
 from main import AppServer, Handler, SHANGHAI, backup_database, password_hash
 from organizer import MODEL, OrganizerError, siliconflow, validate_items
 from store import HistoryChanged, Store
@@ -357,6 +358,142 @@ class FlowTest(unittest.TestCase):
             self.assertIn("+08:00", message["received_at"])
         with self.assertRaises(OrganizerError):
             siliconflow(None, "https://api.siliconflow.cn/v1", MODEL)("example", 1, [])
+
+    def test_antigravity_cli_stream_json_batch_and_limits(self):
+        home = self.db_path.parent / "agy-home"
+        cli = Antigravity("agy", "gemini-flash-test", home, effort="low")
+        cli.prepare()
+        settings = json.loads((home / ".gemini" / "antigravity-cli" / "settings.json").read_text())
+        self.assertIn("command(*)", settings["permissions"]["deny"])
+
+        session_id = "c3b66b04-872b-4fbe-a3a4-058a026ef20a"
+        claims = [
+            {"id": 1, "text": "测一下 H100 吞吐量", "received_at": 1000.0},
+            {"id": 2, "text": "顺便补一下 H100 吞吐测试的 batch size", "received_at": 1005.0},
+        ]
+        stream_out = "\n".join([
+            json.dumps({"event": "init", "conversation_id": session_id}),
+            json.dumps({
+                "event": "result",
+                "result": {
+                    "conversation_id": session_id,
+                    "status": "SUCCESS",
+                    "usage": {"total_tokens": 3200},
+                    "structured_output": {
+                        "results": [
+                            {"id": 1, "items": [{"kind": "idea", "title": "测 H100 吞吐", "details": "", "existing_id": None, "batch_ref": None}]},
+                            {"id": 2, "items": [{"kind": "idea", "title": "补充 batch size", "details": "", "existing_id": None, "batch_ref": "1:0"}]},
+                        ]
+                    },
+                },
+            }),
+        ])
+        fake_proc = type("Proc", (), {"returncode": 0, "stdout": stream_out, "stderr": ""})()
+        with patch("antigravity.subprocess.run", return_value=fake_proc) as mocked:
+            tokens, sid, output, backoff = cli.run_batch(claims, [], None)
+            self.assertEqual((tokens, sid, backoff), (3200, session_id, 0))
+            self.assertEqual(len(output["results"]), 2)
+            cmd = mocked.call_args.args[0]
+            self.assertIn("--disable-slash-commands", cmd)
+            self.assertIn("--effort", cmd)
+            self.assertEqual(mocked.call_args.kwargs["env"]["HOME"], str(home.resolve()))
+
+        # Test end-to-end BatchWorker with priority trigger and daily call cap.
+        batch_db = self.db_path.parent / "agy-batch.sqlite3"
+        batch_store = Store(batch_db)
+        fake_org = type("FakeAgy", (), {"run_batch": lambda _s, c, cand, conv: (3200, session_id, output, 0)})()
+        worker = BatchWorker(batch_store, fake_org, interval=43200, daily_calls=1, daily_tokens=50000)
+        salt = bytes(16)
+        with patch("socketserver.TCPServer.server_bind"), patch("socketserver.TCPServer.server_activate"):
+            bserver = AppServer(
+                ("127.0.0.1", 0), batch_store, ORIGIN,
+                salt.hex() + "$" + password_hash(PASSWORD, salt), None, worker=worker,
+            )
+        self.addCleanup(bserver.server_close)
+        old = self.server
+        self.server = bserver
+        try:
+            auth = self.android_session()
+            c1 = self.request("POST", "/api/captures", {"text": claims[0]["text"], "request_id": "agy-req-00000001"}, **auth)[2]
+            c2 = self.request("POST", "/api/captures", {"text": claims[1]["text"], "request_id": "agy-req-00000002"}, **auth)[2]
+            bserver.worker.start()
+            self.addCleanup(bserver.worker.join, 5)
+            self.addCleanup(bserver.worker.stop)
+            self.assertEqual(self.wait_for(c1["id"], auth, "done")["created_count"], 1)
+            self.assertEqual(self.wait_for(c2["id"], auth, "done")["reused_count"], 1)
+            synced = self.request("GET", "/api/sync?since=0", **auth)[2]
+            self.assertTrue(synced["batch_organizer"])
+            self.assertEqual(len(synced["items"]), 1)
+            self.assertEqual(synced["items"][0]["source_count"], 2)
+        finally:
+            self.server = old
+
+    def test_remote_worker_claim_complete_fail_and_stale_recovery(self):
+        api_key = "A" * 43
+        worker_key = "W" * 43
+        remote_db = self.db_path.parent / "remote.sqlite3"
+        rstore = Store(remote_db)
+        rworker = RemoteWorker(rstore, interval=1, daily_calls=5, daily_tokens=50000, stale_after=60)
+        with patch("socketserver.TCPServer.server_bind"), patch("socketserver.TCPServer.server_activate"):
+            rserver = AppServer(
+                ("127.0.0.1", 0), rstore, ORIGIN, "", None,
+                api_key=api_key, worker=rworker, worker_key=worker_key,
+            )
+        rserver.worker.start()
+        self.addCleanup(rserver.server_close)
+        self.addCleanup(rserver.worker.join, 5)
+        self.addCleanup(rserver.worker.stop)
+        old = self.server
+        self.server = rserver
+        try:
+            phone = {"Authorization": "Bearer " + api_key}
+            mac = {"Authorization": "Bearer " + worker_key}
+            # Rejects unauthenticated or wrong key on /api/worker/claim
+            self.assertEqual(self.request("POST", "/api/worker/claim", {})[0], 401)
+            self.assertEqual(self.request("POST", "/api/worker/claim", {}, **phone)[0], 401)
+            self.assertEqual(self.request("POST", "/api/worker/claim", {}, **mac)[2], {"batch": None})
+
+            # Phone submits confirmed text
+            c1 = self.request("POST", "/api/captures", {"text": "提醒明天提交报销单", "request_id": "rem-req-00000001"}, **phone)[2]
+            status, _, claimed = self.request("POST", "/api/worker/claim", {}, **mac)
+            self.assertEqual(status, 200)
+            batch = claimed["batch"]
+            self.assertEqual(len(batch["claims"]), 1)
+            self.assertEqual(batch["claims"][0]["id"], c1["id"])
+
+            # Simulate worker sleep/crash -> stale recovery re-queues capture
+            with rstore.connection() as db:
+                db.execute("UPDATE captures SET processing_since=? WHERE id=?", (time.time() - 600, c1["id"]))
+            self.assertEqual(rstore.recover_stale_processing(stale_after=60), 1)
+            self.assertEqual(rstore.capture_status(c1["id"])["state"], "queued")
+
+            # Re-claim and complete via /api/worker/complete
+            with rstore.connection() as db:
+                db.execute("UPDATE agy_state SET next_automatic=0 WHERE id=1")
+            batch2 = self.request("POST", "/api/worker/claim", {}, **mac)[2]["batch"]
+            self.assertIsNotNone(batch2)
+            sid = "c3b66b04-872b-4fbe-a3a4-058a026ef20a"
+            status, _, done = self.request("POST", "/api/worker/complete", {
+                "run_id": batch2["run_id"],
+                "claims": batch2["claims"],
+                "candidates": batch2["candidates"],
+                "tokens": 2100,
+                "conversation": sid,
+                "output": {
+                    "results": [{
+                        "id": c1["id"],
+                        "items": [{"kind": "idea", "title": "提交报销单", "details": "明天完成", "existing_id": None, "batch_ref": None}],
+                    }]
+                },
+            }, **mac)
+            self.assertEqual(status, 200)
+            self.assertTrue(done["ok"])
+            synced = self.request("GET", "/api/sync?since=0", **phone)[2]
+            self.assertTrue(synced["batch_organizer"])
+            self.assertEqual(len(synced["items"]), 1)
+            self.assertEqual(synced["items"][0]["title"], "提交报销单")
+        finally:
+            self.server = old
 
 
 if __name__ == "__main__":

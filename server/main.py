@@ -21,8 +21,9 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
+from antigravity import Antigravity, BatchWorker, RemoteWorker, SESSION_ID, validate_batch
 from organizer import MODEL, Worker, siliconflow
-from store import Store
+from store import HistoryChanged, Store
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 KINDS = ("question", "idea")
@@ -109,13 +110,16 @@ def parse_since(query):
 class AppServer(ThreadingHTTPServer):
     request_queue_size = 32
 
-    def __init__(self, address, store, origin, password, organize, api_key=""):
+    def __init__(self, address, store, origin, password, organize, api_key="", worker=None, worker_key=""):
         super().__init__(address, Handler)
         self.store = store
         self.origin = origin
         self.api_key = (api_key or "").strip()
         if self.api_key and not SESSION_PATTERN.fullmatch(self.api_key):
             raise ValueError("TODO_API_KEY 格式不正确")
+        self.worker_key = (worker_key or "").strip()
+        if self.worker_key and not SESSION_PATTERN.fullmatch(self.worker_key):
+            raise ValueError("TODO_WORKER_KEY 格式不正确")
         if password:
             self.salt, digest = password.split("$", 1)
             self.salt = bytes.fromhex(self.salt)
@@ -129,7 +133,7 @@ class AppServer(ThreadingHTTPServer):
             self.digest = None
         self.login_attempts = deque()
         self.login_lock = threading.Lock()
-        self.worker = Worker(store, organize)
+        self.worker = worker if worker is not None else Worker(store, organize)
 
     def get_request(self):
         connection, address = super().get_request()
@@ -241,6 +245,97 @@ class Handler(BaseHTTPRequestHandler):
             raise APIError(400, "没有可保存的修改。")
         return edits
 
+    def authenticate_worker(self):
+        self.reject_browser_origin()
+        expected = self.server.worker_key or self.server.api_key
+        if not expected:
+            raise APIError(403, "未配置远端整理密钥。")
+        header = self.headers.get("Authorization")
+        if header is None or not header.startswith("Bearer "):
+            raise APIError(401, "未授权请求。")
+        token = header.removeprefix("Bearer ")
+        if not SESSION_PATTERN.fullmatch(token) or not hmac.compare_digest(token, expected):
+            raise APIError(401, "未授权请求。")
+
+    def _is_batch_mode(self):
+        return isinstance(self.server.worker, (BatchWorker, RemoteWorker))
+
+    def _handle_worker_route(self, path, method):
+        if not isinstance(self.server.worker, RemoteWorker):
+            raise APIError(404, "页面不存在。")
+        self.authenticate_worker()
+        store = self.server.store
+        worker = self.server.worker
+        if path == "/api/worker/claim" and method == "POST":
+            now = time.time()
+            day_start = datetime.fromtimestamp(now, SHANGHAI).replace(
+                hour=0, minute=0, second=0, microsecond=0,
+            ).timestamp()
+            batch = store.claim_batch(
+                now, day_start, worker.interval, worker.daily_calls, worker.daily_tokens,
+                stale_after=worker.stale_after,
+            )
+            if batch is None:
+                return self.respond(200, {"batch": None})
+            claims, conversation, run_id = batch
+            candidates = store.context("\n".join(row["text"] for row in claims), 8, 3)
+            return self.respond(200, {
+                "batch": {
+                    "run_id": run_id,
+                    "claims": claims,
+                    "candidates": candidates,
+                    "conversation": conversation,
+                }
+            })
+        if path == "/api/worker/complete" and method == "POST":
+            body = self.body()
+            run_id = body.get("run_id")
+            claims = body.get("claims")
+            candidates = body.get("candidates")
+            output = body.get("output")
+            tokens = body.get("tokens", 0)
+            conversation = body.get("conversation")
+            if (type(run_id) is not int or run_id <= 0 or not isinstance(claims, list) or not claims
+                    or not isinstance(candidates, list) or not isinstance(output, dict)
+                    or type(tokens) is not int or tokens < 0):
+                raise APIError(400, "整理结果格式不正确。")
+            if conversation is not None and (not isinstance(conversation, str) or not SESSION_ID.fullmatch(conversation)):
+                raise APIError(400, "会话编号格式不正确。")
+            store.record_agy_usage(run_id, tokens, conversation)
+            try:
+                results = validate_batch(output, claims, candidates)
+                store.complete_batch(results, candidates)
+            except HistoryChanged:
+                for row in claims:
+                    store.fail(row["id"], "相关待办刚刚有修改，原文已保留，可重试。")
+                raise APIError(409, "相关待办已变化。") from None
+            except (TypeError, AttributeError, ValueError, KeyError, IndexError):
+                for row in claims:
+                    store.fail(row["id"], "Gemini 未返回有效清单，原文已保留，可重试。")
+                raise APIError(400, "清单校验失败。") from None
+            return self.respond(200, {"ok": True, "completed": len(claims)})
+        if path == "/api/worker/fail" and method == "POST":
+            body = self.body()
+            run_id = body.get("run_id", 0)
+            claim_ids = body.get("claim_ids")
+            tokens = body.get("tokens", 0)
+            backoff = body.get("backoff", 0)
+            message = clean_text(body.get("error", "远端整理失败，原文已保留，可重试。"), "错误信息", 200)
+            if (type(run_id) is not int or run_id < 0 or not isinstance(claim_ids, list)
+                    or not all(type(i) is int and i > 0 for i in claim_ids)
+                    or type(tokens) is not int or tokens < 0
+                    or type(backoff) is not int or backoff < 0):
+                raise APIError(400, "失败回执格式不正确。")
+            if run_id > 0:
+                store.record_agy_usage(run_id, tokens)
+            if backoff > 0:
+                store.defer_batch(claim_ids, time.time() + backoff, message)
+            else:
+                for cid in claim_ids:
+                    store.fail(cid, message)
+            return self.respond(200, {"ok": True})
+        raise APIError(404, "页面不存在。")
+
     def route(self):
         url = urlsplit(self.path)
         path, method = url.path, self.command
@@ -252,6 +347,8 @@ class Handler(BaseHTTPRequestHandler):
             except sqlite3.Error:
                 ok = False
             return self.respond(200 if ok else 503, {"ok": ok})
+        if path.startswith("/api/worker/"):
+            return self._handle_worker_route(path, method)
         if path == "/api/android/login" and method == "POST":
             self.reject_browser_origin()
             password = clean_text(self.body().get("password"), "密码", 256)
@@ -268,7 +365,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(200, {"ok": True})
         if path == "/api/sync" and method == "GET":
             since = parse_since(url.query)
-            return self.respond(200, store.sync(since))
+            return self.respond(200, dict(store.sync(since), batch_organizer=self._is_batch_mode()))
         if path == "/api/captures" and method == "POST":
             body = self.body()
             text = clean_text(body.get("text"), "原文", 4000)
@@ -282,7 +379,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(202, store.capture_status(row["id"]))
         if path == "/api/captures" and method == "GET":
             return self.respond(200, store.outstanding())
-        capture = re.fullmatch(r"/api/captures/([1-9][0-9]{0,17})(/retry)?", path)
+        capture = re.fullmatch(r"/api/captures/([1-9][0-9]{0,17})(/retry|/organize)?", path)
         if capture:
             capture_id = int(capture[1])
             status = store.capture_status(capture_id)
@@ -290,8 +387,13 @@ class Handler(BaseHTTPRequestHandler):
                 raise APIError(404, "这条录入不存在。")
             if method == "GET" and not capture[2]:
                 return self.respond(200, status)
-            if method == "POST" and capture[2]:
-                if not store.retry(capture_id):
+            if method == "POST" and capture[2] == "/organize" and self._is_batch_mode():
+                if not store.prioritize(capture_id) and status["state"] != "processing":
+                    raise APIError(409, "这条录入已离开等待队列，请刷新。")
+                self.server.worker.wake.set()
+                return self.respond(202, store.capture_status(capture_id))
+            if method == "POST" and capture[2] == "/retry":
+                if not store.retry(capture_id, priority=self._is_batch_mode()):
                     raise APIError(409, "只有整理失败的录入可以重试。")
                 self.server.worker.wake.set()
                 return self.respond(202, store.capture_status(capture_id))
@@ -398,11 +500,50 @@ def run():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             parser.error("此数据库已经由另一服务实例使用")
-        key = os.environ.get("SILICONFLOW_API_KEY")
-        base_url = os.environ.get("SILICONFLOW_BASE_URL", "https://api.siliconflow.cn/v1").rstrip("/")
-        organize = siliconflow(key, base_url, os.environ.get("SILICONFLOW_MODEL", MODEL))
+        store = Store(path)
+        provider = os.environ.get("TODO_ORGANIZER", "siliconflow")
+        if provider == "agy":
+            model = os.environ.get("TODO_AGY_MODEL", "").strip()
+            if not model:
+                parser.error("请配置 TODO_AGY_MODEL，避免自动选择高消耗模型")
+            cli = Antigravity(
+                os.environ.get("TODO_AGY_BIN", "agy"), model,
+                os.environ.get("TODO_AGY_HOME", str(path.parent / "agy-home")),
+                os.environ.get("TODO_AGY_EFFORT", "low"),
+            )
+            try:
+                interval = int(os.environ.get("TODO_AGY_BATCH_INTERVAL", "43200"))
+                daily_calls = int(os.environ.get("TODO_AGY_DAILY_CALLS", "4"))
+                daily_tokens = int(os.environ.get("TODO_AGY_DAILY_TOKENS", "120000"))
+                if min(interval, daily_calls, daily_tokens) < 1:
+                    raise ValueError("整理间隔、次数和 token 上限都必须是正整数")
+                cli.prepare()
+            except (OSError, ValueError, TypeError, AttributeError) as exc:
+                parser.error(f"Antigravity CLI 配置无效：{exc}")
+            worker = BatchWorker(store, cli, interval, daily_calls, daily_tokens)
+            organize = None
+        elif provider == "remote":
+            try:
+                interval = int(os.environ.get("TODO_AGY_BATCH_INTERVAL", "1"))
+                daily_calls = int(os.environ.get("TODO_AGY_DAILY_CALLS", "12"))
+                daily_tokens = int(os.environ.get("TODO_AGY_DAILY_TOKENS", "180000"))
+                stale_after = int(os.environ.get("TODO_WORKER_STALE_SECONDS", "300"))
+                if min(interval, daily_calls, daily_tokens, stale_after) < 1:
+                    raise ValueError("整理间隔、次数、token 上限和超时阈值都必须是正整数")
+            except ValueError as exc:
+                parser.error(f"远端整理模式配置无效：{exc}")
+            worker = RemoteWorker(store, interval, daily_calls, daily_tokens, stale_after=stale_after)
+            organize = None
+        elif provider == "siliconflow":
+            key = os.environ.get("SILICONFLOW_API_KEY")
+            base_url = os.environ.get("SILICONFLOW_BASE_URL", "https://api.siliconflow.cn/v1").rstrip("/")
+            organize = siliconflow(key, base_url, os.environ.get("SILICONFLOW_MODEL", MODEL))
+            worker = None
+        else:
+            parser.error("TODO_ORGANIZER 只能是 agy、remote 或 siliconflow")
+        worker_key = os.environ.get("TODO_WORKER_KEY", "").strip()
         with AppServer(("127.0.0.1", int(os.environ.get("TODO_PORT", "8767"))),
-                       Store(path), origin, password, organize, api_key=api_key) as server:
+                       store, origin, password, organize, api_key=api_key, worker=worker, worker_key=worker_key) as server:
             server.worker.start()
             logging.warning("随手待办服务已启动，监听 127.0.0.1:%s", server.server_port)
             try:
@@ -411,7 +552,7 @@ def run():
                 pass
             finally:
                 server.worker.stop()
-                server.worker.join(timeout=50)
+                server.worker.join(timeout=70 if worker else 50)
 
 
 if __name__ == "__main__":

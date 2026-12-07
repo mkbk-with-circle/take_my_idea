@@ -10,12 +10,22 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
+import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.Date;
+import java.util.List;
+import java.util.Locale;
+import java.util.TimeZone;
 import java.util.UUID;
 
 final class VoiceFiles {
+    private static final TimeZone BEIJING = TimeZone.getTimeZone("Asia/Shanghai");
+    private static final Object AMBIENT_LOCK = new Object();
+
     static BufferedWriter newTranscript(Context context) throws IOException {
         File directory = new File(root(context), System.currentTimeMillis() + "-" + UUID.randomUUID());
         if (!directory.mkdirs()) throw new IOException("无法创建文字转写目录");
@@ -36,6 +46,87 @@ final class VoiceFiles {
 
     private static File root(Context context) {
         return new File(context.getFilesDir(), "voice");
+    }
+
+    private static File ambientRoot(Context context) {
+        return new File(context.getFilesDir(), "ambient");
+    }
+
+    static String todayDateKey() {
+        SimpleDateFormat fmt = new SimpleDateFormat("yyyy-MM-dd", Locale.ROOT);
+        fmt.setTimeZone(BEIJING);
+        return fmt.format(new Date());
+    }
+
+    static String nowTimeTag() {
+        SimpleDateFormat fmt = new SimpleDateFormat("HH:mm:ss", Locale.ROOT);
+        fmt.setTimeZone(BEIJING);
+        return fmt.format(new Date());
+    }
+
+    static File ambientFile(Context context, String dayKey) {
+        return new File(ambientRoot(context), dayKey + ".txt");
+    }
+
+    static File appendAmbientLine(Context context, String text) throws IOException {
+        synchronized (AMBIENT_LOCK) {
+            File dir = ambientRoot(context);
+            if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("无法创建持续听写目录");
+            File file = new File(dir, todayDateKey() + ".txt");
+            String line = "[" + nowTimeTag() + "] " + text.trim() + "\n";
+            try (FileOutputStream out = new FileOutputStream(file, true)) {
+                out.write(line.getBytes(StandardCharsets.UTF_8));
+                out.flush();
+            }
+            return file;
+        }
+    }
+
+    static List<File> listAmbientFiles(Context context) {
+        File[] files = ambientRoot(context).listFiles(
+                f -> f.isFile() && f.getName().matches("[0-9]{4}-[0-9]{2}-[0-9]{2}\\.txt"));
+        List<File> list = new ArrayList<>();
+        if (files == null) return list;
+        Arrays.sort(files, Comparator.comparing(File::getName).reversed());
+        list.addAll(Arrays.asList(files));
+        return list;
+    }
+
+    static String readTailUtf8(File file, int maxBytes) throws IOException {
+        if (file == null || !file.isFile()) return "";
+        long len = file.length();
+        if (len <= 0) return "";
+        long start = Math.max(0, len - maxBytes);
+        byte[] buf = new byte[(int) (len - start)];
+        try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
+            raf.seek(start);
+            raf.readFully(buf);
+        }
+        int offset = 0;
+        if (start > 0) {
+            // Skip past partial UTF-8 lead/continuation bytes to the next newline for clean lines.
+            while (offset < buf.length && buf[offset] != '\n') offset++;
+            if (offset < buf.length) offset++;
+        }
+        return new String(buf, offset, buf.length - offset, StandardCharsets.UTF_8);
+    }
+
+    static String readFromByteOffset(File file, long startOffset, int maxChars) throws IOException {
+        if (file == null || !file.isFile()) return "";
+        long len = file.length();
+        if (len <= startOffset) return "";
+        long safeStart = Math.max(0, Math.min(startOffset, len));
+        long maxBytes = Math.min(len - safeStart, (long) maxChars * 4L);
+        byte[] buf = new byte[(int) maxBytes];
+        try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
+            raf.seek(safeStart);
+            raf.readFully(buf);
+        }
+        String text = new String(buf, StandardCharsets.UTF_8).trim();
+        if (text.length() > maxChars) {
+            text = text.substring(text.length() - maxChars);
+        }
+        return text;
     }
 
     static BufferedReader read(File text) throws IOException {

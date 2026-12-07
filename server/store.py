@@ -47,6 +47,19 @@ CREATE TABLE IF NOT EXISTS sessions (
     channel TEXT NOT NULL,
     expires_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS agy_state (
+    id INTEGER PRIMARY KEY CHECK(id=1),
+    conversation TEXT,
+    next_automatic REAL NOT NULL DEFAULT 0,
+    blocked_until REAL NOT NULL DEFAULT 0
+);
+INSERT OR IGNORE INTO agy_state(id) VALUES(1);
+CREATE TABLE IF NOT EXISTS agy_runs (
+    id INTEGER PRIMARY KEY,
+    started_at REAL NOT NULL,
+    tokens INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS agy_runs_started ON agy_runs(started_at);
 """
 
 ITEM_SELECT = """SELECT i.id,i.kind,i.title,i.details,i.resolved,c.received_at,
@@ -77,6 +90,10 @@ class Store:
                 db.execute("ALTER TABLE captures ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
             if "available_at" not in capture_columns:
                 db.execute("ALTER TABLE captures ADD COLUMN available_at REAL NOT NULL DEFAULT 0")
+            if "priority" not in capture_columns:
+                db.execute("ALTER TABLE captures ADD COLUMN priority INTEGER NOT NULL DEFAULT 0")
+            if "processing_since" not in capture_columns:
+                db.execute("ALTER TABLE captures ADD COLUMN processing_since REAL NOT NULL DEFAULT 0")
             item_columns = {row["name"] for row in db.execute("PRAGMA table_info(items)")}
             if "updated_at" not in item_columns:
                 db.execute("ALTER TABLE items ADD COLUMN updated_at REAL NOT NULL DEFAULT 0")
@@ -101,7 +118,7 @@ class Store:
                 db.execute("UPDATE meta SET value=? WHERE key='sync_version'", (version,))
             # One server process owns the database and its worker.
             db.execute(
-                "UPDATE captures SET state='queued',attempts=max(attempts-1,0) WHERE state='processing'"
+                "UPDATE captures SET state='queued',attempts=max(attempts-1,0),processing_since=0 WHERE state='processing'"
             )
 
     @contextmanager
@@ -203,7 +220,83 @@ class Store:
             ).fetchone()
             return dict(row) if row else None
 
-    def context(self, text):
+    def prioritize(self, capture_id):
+        with self.connection() as db:
+            return db.execute(
+                "UPDATE captures SET priority=1 WHERE id=? AND state='queued'", (capture_id,)
+            ).rowcount > 0
+
+    def recover_stale_processing(self, now=None, stale_after=300):
+        now = time.time() if now is None else now
+        cutoff = now - stale_after
+        with self.connection() as db:
+            return db.execute(
+                """UPDATE captures
+                   SET state='queued',attempts=max(attempts-1,0),processing_since=0
+                   WHERE state='processing' AND processing_since>0 AND processing_since<=?""",
+                (cutoff,),
+            ).rowcount
+
+    def claim_batch(self, now, day_start, interval, max_calls, max_tokens, stale_after=300):
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if stale_after > 0:
+                db.execute(
+                    """UPDATE captures
+                       SET state='queued',attempts=max(attempts-1,0),processing_since=0
+                       WHERE state='processing' AND processing_since>0 AND processing_since<=?""",
+                    (now - stale_after,),
+                )
+            state = db.execute("SELECT * FROM agy_state WHERE id=1").fetchone()
+            if now < state["blocked_until"]:
+                return None
+            calls, tokens = db.execute(
+                "SELECT count(*),coalesce(sum(tokens),0) FROM agy_runs WHERE started_at>=?",
+                (day_start,),
+            ).fetchone()
+            if calls >= max_calls or tokens >= max_tokens:
+                return None
+            rows = [dict(row) for row in db.execute(
+                """SELECT id,text,received_at,priority FROM captures
+                   WHERE state='queued' AND available_at<=?
+                   ORDER BY priority DESC,id LIMIT 8""", (now,)
+            )]
+            automatic = now >= state["next_automatic"]
+            if not rows or not (automatic or rows[0]["priority"]):
+                return None
+            # Bound the input, even if all eight records are at the capture length limit.
+            claims, length = [], 0
+            for row in rows:
+                length += len(row["text"])
+                if length > 10000:
+                    break
+                claims.append(row)
+            claims.sort(key=lambda row: row["id"])
+            db.executemany(
+                "UPDATE captures SET state='processing',attempts=attempts+1,error=NULL,processing_since=? WHERE id=?",
+                [(now, row["id"]) for row in claims],
+            )
+            if automatic:
+                db.execute("UPDATE agy_state SET next_automatic=? WHERE id=1", (now + interval,))
+            run = db.execute("INSERT INTO agy_runs(started_at) VALUES(?)", (now,)).lastrowid
+            return claims, state["conversation"], run
+
+    def record_agy_usage(self, run, tokens, conversation=None):
+        with self.connection() as db:
+            db.execute("UPDATE agy_runs SET tokens=? WHERE id=?", (tokens, run))
+            if conversation:
+                db.execute("UPDATE agy_state SET conversation=? WHERE id=1", (conversation,))
+
+    def defer_batch(self, claims, until, message):
+        with self.connection() as db:
+            db.execute("UPDATE agy_state SET blocked_until=max(blocked_until,?) WHERE id=1", (until,))
+            db.executemany(
+                """UPDATE captures SET state='queued',available_at=?,priority=0,processing_since=0,error=?
+                   WHERE id=? AND state='processing'""",
+                [(until, message, row["id"] if isinstance(row, dict) else row) for row in claims],
+            )
+
+    def context(self, text, related_limit=12, recent_limit=4):
         with self.connection() as db:
             db.execute("BEGIN")
             records = {row["id"]: dict(row, updates=[]) for row in db.execute(
@@ -233,61 +326,73 @@ class Store:
         ordered = list(records.values())
         ranked = [(relevance(row), row) for row in ordered]
         ranked.sort(key=lambda pair: pair[0], reverse=True)
-        selected = {row["id"]: row for score, row in ranked[:12] if score > 0}
-        for row in ordered[:4]:
+        selected = {row["id"]: row for score, row in ranked[:related_limit] if score > 0}
+        for row in ordered[:recent_limit]:
             selected.setdefault(row["id"], row)
         return list(selected.values())
 
     def complete(self, capture_id, items, candidates=()):
+        self.complete_batch([(capture_id, items)], candidates)
+
+    def complete_batch(self, results, candidates=()):
         suggested = {row["id"]: row for row in candidates}
         now = time.time()
+        batch_items = {}
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            state = db.execute("SELECT state FROM captures WHERE id=?", (capture_id,)).fetchone()
-            if state is None or state["state"] != "processing":
-                return
-            for item in items:
-                values = item["kind"], item["title"], item["details"]
-                existing_id = item.get("existing_id")
-                if existing_id is not None:
-                    snapshot = suggested.get(existing_id)
-                    current = db.execute(
-                        "SELECT kind,title,details,resolved,deleted FROM items WHERE id=?",
-                        (existing_id,),
-                    ).fetchone()
-                    if (snapshot is None or current is None or current["deleted"]
-                            or item["kind"] != current["kind"]
-                            or tuple(current)[:4] != tuple(snapshot[key] for key in ("kind", "title", "details", "resolved"))):
-                        raise HistoryChanged
-                else:
-                    row = db.execute(
-                        """SELECT id FROM items WHERE deleted=0 AND kind=? AND title=? AND details=?
-                           ORDER BY id LIMIT 1""", values
-                    ).fetchone()
-                    if row is None:
-                        rev = self._bump_version(db)
-                        db.execute(
-                            """INSERT INTO items(capture_id,kind,title,details,updated_at,revision,deleted)
-                               VALUES(?,?,?,?,?,?,0)""",
-                            (capture_id, *values, now, rev),
-                        )
-                        continue
-                    existing_id = row["id"]
-                # The founding raw note is already available through items.capture_id.
-                # Repeated decisions for the same item inside this capture share one source.
-                changed = db.execute(
-                    """INSERT INTO item_mentions(item_id,capture_id,title,details)
-                       SELECT id,?,?,? FROM items WHERE id=? AND deleted=0 AND capture_id!=?
-                       ON CONFLICT(item_id,capture_id) DO NOTHING""",
-                    (capture_id, item["title"], item["details"], existing_id, capture_id),
-                ).rowcount
-                if changed:
+            for capture_id, items in results:
+                self._complete_capture(db, capture_id, items, suggested, batch_items, now)
+
+    def _complete_capture(self, db, capture_id, items, suggested, batch_items, now):
+        state = db.execute("SELECT state FROM captures WHERE id=?", (capture_id,)).fetchone()
+        if state is None or state["state"] != "processing":
+            return
+        for index, item in enumerate(items):
+            values = item["kind"], item["title"], item["details"]
+            existing_id = item.get("existing_id")
+            batch_ref = item.get("batch_ref")
+            if batch_ref:
+                existing_id = batch_items[batch_ref]
+            elif existing_id is not None:
+                snapshot = suggested.get(existing_id)
+                current = db.execute(
+                    "SELECT kind,title,details,resolved,deleted FROM items WHERE id=?",
+                    (existing_id,),
+                ).fetchone()
+                if (snapshot is None or current is None or current["deleted"]
+                        or item["kind"] != current["kind"]
+                        or tuple(current)[:4] != tuple(snapshot[key] for key in ("kind", "title", "details", "resolved"))):
+                    raise HistoryChanged
+            else:
+                row = db.execute(
+                    """SELECT id FROM items WHERE deleted=0 AND kind=? AND title=? AND details=?
+                       ORDER BY id LIMIT 1""", values
+                ).fetchone()
+                if row is None:
                     rev = self._bump_version(db)
-                    db.execute(
-                        "UPDATE items SET updated_at=?,revision=? WHERE id=?",
-                        (now, rev, existing_id),
-                    )
-            db.execute("UPDATE captures SET state='done',error=NULL WHERE id=?", (capture_id,))
+                    batch_items[f"{capture_id}:{index}"] = db.execute(
+                        """INSERT INTO items(capture_id,kind,title,details,updated_at,revision,deleted)
+                           VALUES(?,?,?,?,?,?,0)""",
+                        (capture_id, *values, now, rev),
+                    ).lastrowid
+                    continue
+                existing_id = row["id"]
+            batch_items[f"{capture_id}:{index}"] = existing_id
+            # The founding raw note is already available through items.capture_id.
+            # Repeated decisions for the same item inside this capture share one source.
+            changed = db.execute(
+                """INSERT INTO item_mentions(item_id,capture_id,title,details)
+                   SELECT id,?,?,? FROM items WHERE id=? AND deleted=0 AND capture_id!=?
+                   ON CONFLICT(item_id,capture_id) DO NOTHING""",
+                (capture_id, item["title"], item["details"], existing_id, capture_id),
+            ).rowcount
+            if changed:
+                rev = self._bump_version(db)
+                db.execute(
+                    "UPDATE items SET updated_at=?,revision=? WHERE id=?",
+                    (now, rev, existing_id),
+                )
+        db.execute("UPDATE captures SET state='done',error=NULL,priority=0,processing_since=0 WHERE id=?", (capture_id,))
 
     def create_item(self, kind, title, details):
         now = time.time()
@@ -325,7 +430,7 @@ class Store:
 
     def fail(self, capture_id, error):
         with self.connection() as db:
-            db.execute("UPDATE captures SET state='failed',error=? WHERE id=?", (error, capture_id))
+            db.execute("UPDATE captures SET state='failed',error=?,processing_since=0 WHERE id=?", (error, capture_id))
 
     def schedule_retry(self, capture_id, delay, message="整理服务暂时繁忙，等待自动重试。"):
         with self.connection() as db:
@@ -334,12 +439,12 @@ class Store:
                 (message, time.time() + delay, capture_id),
             )
 
-    def retry(self, capture_id):
+    def retry(self, capture_id, *, priority=False):
         with self.connection() as db:
             return db.execute(
-                """UPDATE captures SET state='queued',error=NULL,attempts=0,available_at=0
+                """UPDATE captures SET state='queued',error=NULL,attempts=0,available_at=0,priority=?
                    WHERE id=? AND state='failed'""",
-                (capture_id,),
+                (int(priority), capture_id),
             ).rowcount > 0
 
     def probe(self):

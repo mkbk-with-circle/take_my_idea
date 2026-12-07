@@ -224,10 +224,10 @@ cmd_apk() {
     fi
     export TODO_KEYSTORE="$keystore"
 
-    if [[ -z "${JAVA_HOME:-}" ]]; then
+    if [[ -z "${JAVA_HOME:-}" || ! -x "${JAVA_HOME}/bin/javac" ]]; then
         local jbr
         jbr="$(ls -d "$HOME"/Library/Java/JavaVirtualMachines/jbr-17*/Contents/Home 2>/dev/null | head -n 1 || true)"
-        if [[ -n "$jbr" ]]; then
+        if [[ -n "$jbr" && -x "$jbr/bin/javac" ]]; then
             export JAVA_HOME="$jbr"
         elif command -v /usr/libexec/java_home >/dev/null 2>&1; then
             JAVA_HOME="$(/usr/libexec/java_home -v 17 2>/dev/null || true)"
