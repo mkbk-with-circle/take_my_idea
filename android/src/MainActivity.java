@@ -415,7 +415,9 @@ public final class MainActivity extends Activity {
         actions.addView(ambientExportBtn, expParams);
         View spacer = new View(this);
         actions.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1));
-        actions.addView(ambientSendBtn, new LinearLayout.LayoutParams(-2, -2));
+        LinearLayout.LayoutParams sendAmbParams = new LinearLayout.LayoutParams(-2, -2);
+        sendAmbParams.setMarginStart(dp(8));
+        actions.addView(ambientSendBtn, sendAmbParams);
         add(controlCard, actions, -2, 14);
 
         // Live transcript stream card
@@ -1264,7 +1266,7 @@ public final class MainActivity extends Activity {
             selectedAmbientDay = VoiceFiles.todayDateKey();
         }
         String today = VoiceFiles.todayDateKey();
-        ambientDayBtn.setText(selectedAmbientDay.equals(today) ? "今日 · " + selectedAmbientDay.substring(5) : selectedAmbientDay);
+        ambientDayBtn.setText(selectedAmbientDay.equals(today) ? "今日" : selectedAmbientDay.substring(5));
         File file = VoiceFiles.ambientFile(this, selectedAmbientDay);
         long len = file.isFile() ? file.length() : 0;
         if (!force && len == lastRenderedAmbientLength && VoiceRecordingService.ambientVersion == lastRenderedAmbientVersion) {
