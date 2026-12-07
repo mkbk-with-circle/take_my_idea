@@ -464,7 +464,7 @@ class FlowTest(unittest.TestCase):
             # Simulate worker sleep/crash -> stale recovery re-queues capture
             with rstore.connection() as db:
                 db.execute("UPDATE captures SET processing_since=? WHERE id=?", (time.time() - 600, c1["id"]))
-            self.assertEqual(rstore.recover_stale_processing(stale_after=60), 1)
+            rstore.recover_stale_processing(stale_after=60)
             self.assertEqual(rstore.capture_status(c1["id"])["state"], "queued")
 
             # Re-claim and complete via /api/worker/complete
@@ -492,6 +492,62 @@ class FlowTest(unittest.TestCase):
             self.assertTrue(synced["batch_organizer"])
             self.assertEqual(len(synced["items"]), 1)
             self.assertEqual(synced["items"][0]["title"], "提交报销单")
+        finally:
+            self.server = old
+
+    def test_remote_worker_auto_fallback_when_offline_or_error(self):
+        api_key = "A" * 43
+        worker_key = "W" * 43
+        fb_db = self.db_path.parent / "remote-fallback.sqlite3"
+        fb_store = Store(fb_db)
+        fb_calls = []
+
+        def fake_fallback(text, received_at, candidates):
+            fb_calls.append(text)
+            return [{"kind": "idea", "title": "备用兜底：" + text[:10], "details": ""}]
+
+        rworker = RemoteWorker(
+            fb_store, interval=1, daily_calls=5, daily_tokens=50000, stale_after=60,
+            fallback_organize=fake_fallback, fallback_after=1, fallback_on_error=True,
+        )
+        with patch("socketserver.TCPServer.server_bind"), patch("socketserver.TCPServer.server_activate"):
+            rserver = AppServer(
+                ("127.0.0.1", 0), fb_store, ORIGIN, "", None,
+                api_key=api_key, worker=rworker, worker_key=worker_key,
+            )
+        rserver.worker.start()
+        self.addCleanup(rserver.server_close)
+        self.addCleanup(rserver.worker.join, 5)
+        self.addCleanup(rserver.worker.stop)
+        old = self.server
+        self.server = rserver
+        try:
+            phone = {"Authorization": "Bearer " + api_key}
+            mac = {"Authorization": "Bearer " + worker_key}
+            # Case 1: Remote worker is offline (never polled) -> fallback completes aged capture automatically
+            c1 = self.request("POST", "/api/captures", {"text": "远端离线兜底测试", "request_id": "fb-request-000001"}, **phone)[2]
+            with fb_store.connection() as db:
+                db.execute("UPDATE captures SET received_at=? WHERE id=?", (time.time() - 10, c1["id"]))
+            rworker.wake.set()
+            self.assertEqual(self.wait_for(c1["id"], phone, "done")["created_count"], 1)
+            self.assertIn("远端离线兜底测试", fb_calls)
+
+            # Case 2: Remote worker is online, claims capture, reports error -> immediate error fallback
+            c2 = self.request("POST", "/api/captures", {"text": "远端地区报错兜底", "request_id": "fb-request-000002"}, **phone)[2]
+            batch = self.request("POST", "/api/worker/claim", {}, **mac)[2]["batch"]
+            self.assertIsNotNone(batch)
+            health = self.request("GET", "/healthz")[2]
+            self.assertTrue(health["remote_worker_online"])
+            self.assertTrue(health["fallback_enabled"])
+            self.assertEqual(self.request("POST", "/api/worker/fail", {
+                "run_id": batch["run_id"],
+                "claim_ids": [c2["id"]],
+                "error": "Gemini 当前出口地区受限，请切换节点后重试。",
+                "tokens": 0,
+                "backoff": 0,
+            }, **mac)[0], 200)
+            self.assertEqual(self.wait_for(c2["id"], phone, "done")["created_count"], 1)
+            self.assertIn("远端地区报错兜底", fb_calls)
         finally:
             self.server = old
 

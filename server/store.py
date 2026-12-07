@@ -226,6 +226,29 @@ class Store:
                 "UPDATE captures SET priority=1 WHERE id=? AND state='queued'", (capture_id,)
             ).rowcount > 0
 
+    def claim_stale_queued(self, now, min_age):
+        with self.connection() as db:
+            row = db.execute(
+                """UPDATE captures SET state='processing',attempts=attempts+1,error=NULL,processing_since=?
+                   WHERE id=(SELECT id FROM captures
+                             WHERE state='queued' AND available_at<=? AND received_at<=?
+                             ORDER BY id LIMIT 1)
+                   RETURNING id,text,received_at,attempts""",
+                (now, now, now - min_age),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def claim_by_id(self, capture_id, now=None):
+        now = time.time() if now is None else now
+        with self.connection() as db:
+            row = db.execute(
+                """UPDATE captures SET state='processing',attempts=attempts+1,error=NULL,processing_since=?
+                   WHERE id=? AND state IN ('queued','processing')
+                   RETURNING id,text,received_at,attempts""",
+                (now, capture_id),
+            ).fetchone()
+            return dict(row) if row else None
+
     def recover_stale_processing(self, now=None, stale_after=300):
         now = time.time() if now is None else now
         cutoff = now - stale_after

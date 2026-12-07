@@ -149,6 +149,10 @@ class Antigravity:
                 return tokens, None, None, delay
             if re.search(r"authenticat|sign.in|unauthori[sz]ed|\b401\b", error):
                 raise OrganizerError("Antigravity CLI 需要重新登录。")
+            if re.search(r"location is not supported|failed_precondition", error):
+                raise OrganizerError("Gemini 当前出口地区受限，请切换节点后重试。")
+            if re.search(r"timed?\s*out|connection|network|reset by peer|refused|eof|\b50[234]\b", error):
+                return tokens, None, None, 60
             raise OrganizerError("Gemini 整理失败，请检查 CLI 登录和模型配置。")
         session = terminal.get("conversation_id") or conversation
         if not isinstance(session, str) or not SESSION_ID.fullmatch(session):
@@ -210,20 +214,76 @@ class BatchWorker(Worker):
 
 
 class RemoteWorker(Worker):
-    """Watchdog worker when an external host (e.g. my_air Mac) pulls and organizes batches via /api/worker/*."""
+    """Watchdog + optional SiliconFlow fallback when an external host (e.g. my_air Mac) pulls batches via /api/worker/*."""
 
-    def __init__(self, store, interval, daily_calls, daily_tokens, stale_after=300):
-        super().__init__(store, None)
+    def __init__(self, store, interval, daily_calls, daily_tokens, stale_after=300,
+                 fallback_organize=None, fallback_after=180, fallback_on_error=True):
+        super().__init__(store, fallback_organize)
         self.interval = interval
         self.daily_calls = daily_calls
         self.daily_tokens = daily_tokens
         self.stale_after = stale_after
+        self.fallback_after = fallback_after
+        self.fallback_on_error = bool(fallback_on_error and fallback_organize is not None)
+        self.last_poll_at = 0.0
+        self._fallback_ids = []
+        self._lock = __import__("threading").Lock()
+
+    def touch(self):
+        self.last_poll_at = time.time()
+
+    def worker_online(self, now=None):
+        now = time.time() if now is None else now
+        return self.last_poll_at > 0 and (now - self.last_poll_at) <= 90
+
+    def enqueue_fallback(self, claim_ids):
+        if not self.fallback_on_error or not claim_ids:
+            return False
+        with self._lock:
+            for cid in claim_ids:
+                if cid not in self._fallback_ids:
+                    self._fallback_ids.append(cid)
+        self.wake.set()
+        return True
+
+    def _run_fallback_claim(self, claim):
+        try:
+            candidates = self.store.context(claim["text"])
+            items = self.organize(claim["text"], claim["received_at"], candidates)
+        except OrganizerError as exc:
+            self.store.fail(claim["id"], f"远端 Gemini 暂不可用，备用整理失败：{exc}")
+        except Exception:
+            logging.exception("备用整理任务失败，记录 ID %s", claim["id"])
+            self.store.fail(claim["id"], "远端与备用整理均暂不可用，原文已保留，可重试。")
+        else:
+            try:
+                self.store.complete(claim["id"], items, candidates)
+                logging.warning("远端节点离线或异常，已通过备用通道完成记录 #%s", claim["id"])
+            except HistoryChanged:
+                self.store.fail(claim["id"], "整理期间相关待办有修改。可重试。")
 
     def run(self):
         while not self.stopping.is_set():
             try:
-                self.store.recover_stale_processing(stale_after=self.stale_after)
+                now = time.time()
+                self.store.recover_stale_processing(now=now, stale_after=self.stale_after)
+                if self.organize is not None:
+                    # 1. Process explicit error-triggered fallback captures immediately.
+                    while not self.stopping.is_set():
+                        with self._lock:
+                            cid = self._fallback_ids.pop(0) if self._fallback_ids else None
+                        if cid is None:
+                            break
+                        claim = self.store.claim_by_id(cid)
+                        if claim is not None:
+                            self._run_fallback_claim(claim)
+                    # 2. If remote worker is offline and queued items waited longer than fallback_after, use fallback.
+                    if self.fallback_after > 0 and not self.worker_online(now):
+                        stale_claim = self.store.claim_stale_queued(now, self.fallback_after)
+                        if stale_claim is not None:
+                            self._run_fallback_claim(stale_claim)
+                            continue
             except Exception:
-                logging.exception("恢复超时远端整理任务失败")
-            self.wake.wait(30)
+                logging.exception("远端整理守护线程循环异常")
+            self.wake.wait(15)
             self.wake.clear()

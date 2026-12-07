@@ -25,21 +25,37 @@ logging.basicConfig(
 )
 
 
-def api_post(opener, origin, path, token, payload=None, timeout=20):
+def api_post(opener, origin, path, token, payload=None, timeout=20, retries=1):
     data = json.dumps({} if payload is None else payload, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(
-        origin.rstrip("/") + path,
-        data=data,
-        headers={
-            "Authorization": "Bearer " + token,
-            "Content-Type": "application/json",
-            "User-Agent": "ThoughtTodoRemoteWorker/1.0",
-        },
-        method="POST",
-    )
-    with opener.open(req, timeout=timeout) as resp:
-        raw = resp.read(2 * 1024 * 1024)
-        return resp.status, json.loads(raw.decode("utf-8"))
+    last_exc = None
+    for attempt in range(retries):
+        req = urllib.request.Request(
+            origin.rstrip("/") + path,
+            data=data,
+            headers={
+                "Authorization": "Bearer " + token,
+                "Content-Type": "application/json",
+                "User-Agent": "ThoughtTodoRemoteWorker/1.0",
+            },
+            method="POST",
+        )
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                raw = resp.read(2 * 1024 * 1024)
+                return resp.status, json.loads(raw.decode("utf-8"))
+        except (OSError, urllib.error.URLError) as exc:
+            last_exc = exc
+            if attempt + 1 < retries:
+                time.sleep(2 * (attempt + 1))
+                continue
+            raise
+        except urllib.error.HTTPError as exc:
+            last_exc = exc
+            if 500 <= exc.code < 600 and attempt + 1 < retries:
+                time.sleep(2 * (attempt + 1))
+                continue
+            raise
+    raise last_exc
 
 
 def process_once(opener, origin, token, cli):
@@ -65,7 +81,7 @@ def process_once(opener, origin, token, cli):
             "error": str(exc),
             "tokens": 0,
             "backoff": 0,
-        })
+        }, retries=3)
         return True
     except Exception:
         logging.exception("批次 #%s 发生未预期错误", run_id)
@@ -75,18 +91,18 @@ def process_once(opener, origin, token, cli):
             "error": "远端整理节点异常，原文已保留，可重试。",
             "tokens": 0,
             "backoff": 0,
-        })
+        }, retries=3)
         return True
 
     if backoff > 0:
-        logging.warning("批次 #%s 触发额度退避 %ss（tokens=%d）", run_id, backoff, tokens)
+        logging.warning("批次 #%s 触发退避 %ss（tokens=%d）", run_id, backoff, tokens)
         api_post(opener, origin, "/api/worker/fail", token, {
             "run_id": run_id,
             "claim_ids": claim_ids,
-            "error": "Gemini 额度暂不可用，已保留原文。",
+            "error": "Gemini 暂不可用，等待自动重试。",
             "tokens": tokens,
             "backoff": int(backoff),
-        })
+        }, retries=3)
         return True
 
     api_post(opener, origin, "/api/worker/complete", token, {
@@ -96,7 +112,7 @@ def process_once(opener, origin, token, cli):
         "output": output if isinstance(output, dict) else {},
         "tokens": tokens,
         "conversation": session,
-    })
+    }, retries=3)
     logging.info("批次 #%s 已完成回写（%d 条，%d tokens）", run_id, len(claims), tokens)
     return True
 

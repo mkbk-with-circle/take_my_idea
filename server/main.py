@@ -267,6 +267,7 @@ class Handler(BaseHTTPRequestHandler):
         store = self.server.store
         worker = self.server.worker
         if path == "/api/worker/claim" and method == "POST":
+            worker.touch()
             now = time.time()
             day_start = datetime.fromtimestamp(now, SHANGHAI).replace(
                 hour=0, minute=0, second=0, microsecond=0,
@@ -330,6 +331,8 @@ class Handler(BaseHTTPRequestHandler):
                 store.record_agy_usage(run_id, tokens)
             if backoff > 0:
                 store.defer_batch(claim_ids, time.time() + backoff, message)
+            elif worker.enqueue_fallback(claim_ids):
+                logging.warning("远端批次 #%s 失败（%s），已转入备用通道自动兜底", run_id, message)
             else:
                 for cid in claim_ids:
                     store.fail(cid, message)
@@ -346,7 +349,15 @@ class Handler(BaseHTTPRequestHandler):
                 ok = self.server.worker.is_alive()
             except sqlite3.Error:
                 ok = False
-            return self.respond(200 if ok else 503, {"ok": ok})
+            info = {"ok": ok}
+            if isinstance(self.server.worker, RemoteWorker):
+                now = time.time()
+                info["mode"] = "remote"
+                info["remote_worker_online"] = self.server.worker.worker_online(now)
+                if self.server.worker.last_poll_at > 0:
+                    info["remote_worker_age_s"] = int(max(0, now - self.server.worker.last_poll_at))
+                info["fallback_enabled"] = self.server.worker.organize is not None
+            return self.respond(200 if ok else 503, info)
         if path.startswith("/api/worker/"):
             return self._handle_worker_route(path, method)
         if path == "/api/android/login" and method == "POST":
@@ -528,11 +539,24 @@ def run():
                 daily_calls = int(os.environ.get("TODO_AGY_DAILY_CALLS", "12"))
                 daily_tokens = int(os.environ.get("TODO_AGY_DAILY_TOKENS", "180000"))
                 stale_after = int(os.environ.get("TODO_WORKER_STALE_SECONDS", "300"))
-                if min(interval, daily_calls, daily_tokens, stale_after) < 1:
-                    raise ValueError("整理间隔、次数、token 上限和超时阈值都必须是正整数")
+                fallback_after = int(os.environ.get("TODO_FALLBACK_AFTER_SECONDS", "180"))
+                if min(interval, daily_calls, daily_tokens, stale_after) < 1 or fallback_after < 0:
+                    raise ValueError("整理间隔、次数、token 上限和超时阈值必须有效")
             except ValueError as exc:
                 parser.error(f"远端整理模式配置无效：{exc}")
-            worker = RemoteWorker(store, interval, daily_calls, daily_tokens, stale_after=stale_after)
+            sf_key = os.environ.get("SILICONFLOW_API_KEY", "").strip()
+            fallback_organize = None
+            if sf_key and fallback_after > 0:
+                base_url = os.environ.get("SILICONFLOW_BASE_URL", "https://api.siliconflow.cn/v1").rstrip("/")
+                fallback_organize = siliconflow(sf_key, base_url, os.environ.get("SILICONFLOW_MODEL", MODEL))
+            fallback_on_error = os.environ.get("TODO_FALLBACK_ON_ERROR", "1").strip() not in ("0", "false", "False")
+            worker = RemoteWorker(
+                store, interval, daily_calls, daily_tokens,
+                stale_after=stale_after,
+                fallback_organize=fallback_organize,
+                fallback_after=fallback_after,
+                fallback_on_error=fallback_on_error,
+            )
             organize = None
         elif provider == "siliconflow":
             key = os.environ.get("SILICONFLOW_API_KEY")
