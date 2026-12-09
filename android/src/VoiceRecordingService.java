@@ -1,6 +1,7 @@
 package net.thoughttodo.app;
 
 import android.annotation.SuppressLint;
+import android.app.Activity;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -10,10 +11,16 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
+import android.media.AudioAttributes;
+import android.media.AudioDeviceCallback;
+import android.media.AudioDeviceInfo;
 import android.media.AudioFormat;
 import android.media.AudioManager;
+import android.media.AudioPlaybackCaptureConfiguration;
 import android.media.AudioRecord;
 import android.media.MediaRecorder;
+import android.media.projection.MediaProjection;
+import android.media.projection.MediaProjectionManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
@@ -42,6 +49,8 @@ import java.util.concurrent.atomic.AtomicReference;
 public final class VoiceRecordingService extends Service {
     static final String STOP = "net.thoughttodo.app.STOP_VOICE";
     static final String START_AMBIENT = "net.thoughttodo.app.START_AMBIENT";
+    static final String EXTRA_PROJECTION_CODE = "projection_result_code";
+    static final String EXTRA_PROJECTION_DATA = "projection_result_data";
     private static final String PREF_AMBIENT_ON = "ambient_listening_on";
     private static final String CHANNEL = "voice_capture";
     private static final int NOTIFICATION = 76;
@@ -51,17 +60,19 @@ public final class VoiceRecordingService extends Service {
     private static final long LIVE_PARTIAL_INTERVAL_MS = 850L;
 
     static final AtomicBoolean IMPORTING_CALL = new AtomicBoolean(false);
-    static volatile boolean active, finishing, ambientMode, inVoiceCall;
+    static volatile boolean active, finishing, ambientMode, inVoiceCall, internalAudioActive;
     static volatile long startedAt;
     static volatile int writtenSegments;
     static volatile long ambientVersion;
     static volatile String ambientStatusText = "";
+    static volatile String activeRouteLabel = "";
     static volatile String callImportStatus = "";
     static volatile String livePartialText = "";
     static volatile String error;
 
     private volatile boolean stopping;
     private Thread captureThread;
+    private MediaProjection mediaProjection;
 
     @Override public IBinder onBind(Intent intent) {
         return null;
@@ -139,9 +150,12 @@ public final class VoiceRecordingService extends Service {
             finishing = true;
             stopping = true;
             if (captureThread == null) {
+                releaseProjection();
                 ambientMode = false;
                 active = false;
                 inVoiceCall = false;
+                internalAudioActive = false;
+                activeRouteLabel = "";
                 livePartialText = "";
                 stopSelf();
             }
@@ -155,6 +169,11 @@ public final class VoiceRecordingService extends Service {
             return ambientMode ? START_STICKY : START_NOT_STICKY;
         }
 
+        int projCode = intent != null ? intent.getIntExtra(EXTRA_PROJECTION_CODE, 0) : 0;
+        Intent projData = intent != null ? intent.getParcelableExtra(EXTRA_PROJECTION_DATA) : null;
+        boolean hasProjectionGrant = Build.VERSION.SDK_INT >= 29
+                && projCode == Activity.RESULT_OK && projData != null;
+
         error = null;
         ambientMode = wantAmbient;
         if (wantAmbient) {
@@ -164,6 +183,8 @@ public final class VoiceRecordingService extends Service {
         finishing = false;
         stopping = false;
         inVoiceCall = false;
+        internalAudioActive = false;
+        activeRouteLabel = "";
         startedAt = 0;
         writtenSegments = 0;
         livePartialText = "";
@@ -171,22 +192,190 @@ public final class VoiceRecordingService extends Service {
         try {
             Notification notif = notification(wantAmbient, 0, false);
             if (Build.VERSION.SDK_INT >= 30) {
-                startForeground(NOTIFICATION, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+                int fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+                if (hasProjectionGrant) {
+                    fgsType |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION;
+                }
+                startForeground(NOTIFICATION, notif, fgsType);
             } else {
                 startForeground(NOTIFICATION, notif);
+            }
+            if (hasProjectionGrant) {
+                initMediaProjection(projCode, projData);
             }
             captureThread = new Thread(() -> record(wantAmbient), wantAmbient ? "ambient-voice" : "voice-recording");
             captureThread.start();
         } catch (RuntimeException problem) {
-            error = "无法启动麦克风。请检查录音权限。";
+            releaseProjection();
+            error = "无法启动音频采集，请检查录音权限。";
             active = false;
             ambientMode = false;
+            internalAudioActive = false;
             livePartialText = "";
             prefs.edit().putBoolean(PREF_AMBIENT_ON, false).apply();
             stopSelf();
             return START_NOT_STICKY;
         }
         return wantAmbient ? START_STICKY : START_NOT_STICKY;
+    }
+
+    private void initMediaProjection(int resultCode, Intent data) {
+        if (Build.VERSION.SDK_INT < 29) return;
+        try {
+            MediaProjectionManager mpm = getSystemService(MediaProjectionManager.class);
+            if (mpm == null) return;
+            MediaProjection mp = mpm.getMediaProjection(resultCode, data);
+            if (mp == null) return;
+            mp.registerCallback(new MediaProjection.Callback() {
+                @Override public void onStop() {
+                    mediaProjection = null;
+                    internalAudioActive = false;
+                    ambientVersion++;
+                }
+            }, new Handler(Looper.getMainLooper()));
+            mediaProjection = mp;
+            internalAudioActive = true;
+        } catch (Exception e) {
+            android.util.Log.w("ThoughtTodoVoice", "MediaProjection init failed", e);
+            mediaProjection = null;
+            internalAudioActive = false;
+        }
+    }
+
+    private void releaseProjection() {
+        MediaProjection mp = mediaProjection;
+        mediaProjection = null;
+        internalAudioActive = false;
+        if (mp != null) {
+            try { mp.stop(); } catch (Exception ignored) {}
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private AudioRecord openInternalPlaybackRecord() {
+        if (Build.VERSION.SDK_INT < 29) return null;
+        MediaProjection mp = mediaProjection;
+        if (mp == null) return null;
+        try {
+            AudioPlaybackCaptureConfiguration config = new AudioPlaybackCaptureConfiguration.Builder(mp)
+                    .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                    .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                    .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                    .build();
+            int minBuf = AudioRecord.getMinBufferSize(LocalSpeech.SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+            AudioFormat fmt = new AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(LocalSpeech.SAMPLE_RATE)
+                    .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                    .build();
+            AudioRecord rec = new AudioRecord.Builder()
+                    .setAudioPlaybackCaptureConfig(config)
+                    .setAudioFormat(fmt)
+                    .setBufferSizeInBytes(Math.max(minBuf * 2, 8192))
+                    .build();
+            if (rec.getState() != AudioRecord.STATE_INITIALIZED) {
+                rec.release();
+                return null;
+            }
+            rec.startRecording();
+            internalAudioActive = true;
+            return rec;
+        } catch (Exception e) {
+            android.util.Log.w("ThoughtTodoVoice", "AudioPlaybackCapture open failed", e);
+            internalAudioActive = false;
+            return null;
+        }
+    }
+
+    /** Routes microphone input dynamically to Bluetooth / USB / Wired headset or built-in mic. */
+    private String applyDynamicInputRouting(AudioManager am, AudioRecord micRecord) {
+        if (am == null || micRecord == null) return "手机麦";
+        SharedPreferences prefs = getSharedPreferences("thought_todo", MODE_PRIVATE);
+        boolean allowBtMic = prefs.getBoolean("use_bt_mic", true);
+
+        AudioDeviceInfo wiredOrUsb = null;
+        AudioDeviceInfo btInput = null;
+        try {
+            AudioDeviceInfo[] inputs = am.getDevices(AudioManager.GET_DEVICES_INPUTS);
+            for (AudioDeviceInfo dev : inputs) {
+                int type = dev.getType();
+                if (type == AudioDeviceInfo.TYPE_WIRED_HEADSET
+                        || type == AudioDeviceInfo.TYPE_USB_HEADSET
+                        || type == AudioDeviceInfo.TYPE_USB_DEVICE) {
+                    wiredOrUsb = dev;
+                    break;
+                }
+                if (allowBtMic && (type == AudioDeviceInfo.TYPE_BLE_HEADSET
+                        || type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO)) {
+                    btInput = dev;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+
+        String micLabel = "手机麦";
+        try {
+            if (wiredOrUsb != null) {
+                clearBtCommRoute(am);
+                if (Build.VERSION.SDK_INT >= 28) micRecord.setPreferredDevice(wiredOrUsb);
+                int t = wiredOrUsb.getType();
+                micLabel = (t == AudioDeviceInfo.TYPE_USB_HEADSET || t == AudioDeviceInfo.TYPE_USB_DEVICE)
+                        ? "USB耳机麦" : "有线耳机麦";
+            } else if (btInput != null) {
+                boolean routed = enableBtCommRoute(am);
+                if (Build.VERSION.SDK_INT >= 28) micRecord.setPreferredDevice(btInput);
+                micLabel = routed || btInput.getType() == AudioDeviceInfo.TYPE_BLE_HEADSET
+                        ? "蓝牙耳机麦" : "手机麦";
+            } else {
+                clearBtCommRoute(am);
+                if (Build.VERSION.SDK_INT >= 28) micRecord.setPreferredDevice(null);
+                micLabel = "手机麦";
+            }
+        } catch (Exception ignored) {
+        }
+        String fullLabel = internalAudioActive ? (micLabel + " + 手机内录") : micLabel;
+        activeRouteLabel = fullLabel;
+        ambientVersion++;
+        return fullLabel;
+    }
+
+    private boolean enableBtCommRoute(AudioManager am) {
+        if (am == null) return false;
+        try {
+            if (Build.VERSION.SDK_INT >= 31) {
+                List<AudioDeviceInfo> commDevs = am.getAvailableCommunicationDevices();
+                for (AudioDeviceInfo dev : commDevs) {
+                    int t = dev.getType();
+                    if (t == AudioDeviceInfo.TYPE_BLE_HEADSET || t == AudioDeviceInfo.TYPE_BLUETOOTH_SCO) {
+                        return am.setCommunicationDevice(dev);
+                    }
+                }
+            } else if (am.isBluetoothScoAvailableOffCall()) {
+                am.startBluetoothSco();
+                am.setBluetoothScoOn(true);
+                return true;
+            }
+        } catch (RuntimeException ignored) {
+        }
+        return false;
+    }
+
+    private void clearBtCommRoute(AudioManager am) {
+        if (am == null) return;
+        try {
+            if (Build.VERSION.SDK_INT >= 31) {
+                AudioDeviceInfo cur = am.getCommunicationDevice();
+                if (cur != null && (cur.getType() == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                        || cur.getType() == AudioDeviceInfo.TYPE_BLE_HEADSET)) {
+                    am.clearCommunicationDevice();
+                }
+            } else if (am.isBluetoothScoOn()) {
+                am.setBluetoothScoOn(false);
+                am.stopBluetoothSco();
+            }
+        } catch (RuntimeException ignored) {
+        }
     }
 
     private Notification notification(boolean ambient, int count, boolean inCall) {
@@ -208,7 +397,8 @@ public final class VoiceRecordingService extends Service {
                     ? "通话挂断后将自动离线转写双端通话录音"
                     : "系统通话占用麦克风，可在听写页授权系统通话录音自动转写";
         } else {
-            text = count > 0 ? "已实时记录 " + count + " 段 · 文字仅存本机" : "持续监听人声中 · 实时转写不存音频";
+            String route = activeRouteLabel.isEmpty() ? "" : ("（" + activeRouteLabel + "）");
+            text = (count > 0 ? "已实时记录 " + count + " 段" : "持续监听中") + route + " · 仅存本机";
         }
         String actionLabel = ambient ? "关闭听写" : "结束录音";
         return new Notification.Builder(this, CHANNEL)
@@ -343,9 +533,14 @@ public final class VoiceRecordingService extends Service {
         int minimum = AudioRecord.getMinBufferSize(LocalSpeech.SAMPLE_RATE,
                 AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
         if (minimum <= 0) throw new IOException("麦克风不支持 16 kHz");
-        AudioRecord microphone = new AudioRecord(MediaRecorder.AudioSource.MIC, LocalSpeech.SAMPLE_RATE,
+        final AudioRecord microphone = new AudioRecord(MediaRecorder.AudioSource.MIC, LocalSpeech.SAMPLE_RATE,
                 AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, Math.max(minimum * 2, 8192));
+        AudioRecord playbackRecord = null;
+        AudioDeviceCallback deviceCallback = null;
+        Handler mainHandler = new Handler(Looper.getMainLooper());
+
         short[] pcm = new short[LocalSpeech.FRAME_SAMPLES];
+        short[] pbPcm = new short[LocalSpeech.FRAME_SAMPLES];
         float[] frame = new float[LocalSpeech.FRAME_SAMPLES];
         float[] liveBuf = new float[LIVE_MAX_SAMPLES];
         int liveLen = 0;
@@ -356,25 +551,65 @@ public final class VoiceRecordingService extends Service {
         try {
             if (microphone.getState() != AudioRecord.STATE_INITIALIZED) throw new IOException("麦克风初始化失败");
             if (stopping) return false;
+            playbackRecord = openInternalPlaybackRecord();
             microphone.startRecording();
+            applyDynamicInputRouting(audioManager, microphone);
+
+            if (audioManager != null) {
+                deviceCallback = new AudioDeviceCallback() {
+                    @Override public void onAudioDevicesAdded(AudioDeviceInfo[] addedDevices) {
+                        if (!stopping && !inVoiceCall) {
+                            applyDynamicInputRouting(audioManager, microphone);
+                            updateNotification(ambient, writtenSegments, false);
+                        }
+                    }
+                    @Override public void onAudioDevicesRemoved(AudioDeviceInfo[] removedDevices) {
+                        if (!stopping && !inVoiceCall) {
+                            applyDynamicInputRouting(audioManager, microphone);
+                            updateNotification(ambient, writtenSegments, false);
+                        }
+                    }
+                };
+                audioManager.registerAudioDeviceCallback(deviceCallback, mainHandler);
+            }
+
+            SharedPreferences livePrefs = getSharedPreferences("thought_todo", MODE_PRIVATE);
+            boolean lastAllowBtMic = livePrefs.getBoolean("use_bt_mic", true);
             if (startedAt == 0) startedAt = SystemClock.elapsedRealtime();
             if (ambient) {
                 inVoiceCall = false;
                 ambientStatusText = "持续监听中";
+                updateNotification(true, writtenSegments, false);
             }
             while (!stopping) {
                 if (decoder.isDone()) decoder.get();
                 long now = SystemClock.elapsedRealtime();
-                if (ambient && now - lastCallCheckAt >= 900L) {
+                if (now - lastCallCheckAt >= 900L) {
                     lastCallCheckAt = now;
-                    if (isSystemInCall(audioManager)) {
-                        return true;
+                    boolean curAllowBtMic = livePrefs.getBoolean("use_bt_mic", true);
+                    if (curAllowBtMic != lastAllowBtMic) {
+                        lastAllowBtMic = curAllowBtMic;
+                        applyDynamicInputRouting(audioManager, microphone);
+                        updateNotification(ambient, writtenSegments, false);
                     }
-                    if (now - lastFolderPollAt >= 20_000L) {
-                        lastFolderPollAt = now;
-                        final Context appCtx = getApplicationContext();
-                        if (CallRecordingScanner.hasAuthorizedFolder(appCtx) && !IMPORTING_CALL.get()) {
-                            new Thread(() -> scanAndTranscribeNewCalls(appCtx), "periodic-call-scan").start();
+                    if (playbackRecord != null && !livePrefs.getBoolean("capture_internal_audio", true)) {
+                        try { playbackRecord.stop(); } catch (Exception ignored) {}
+                        try { playbackRecord.release(); } catch (Exception ignored) {}
+                        playbackRecord = null;
+                        releaseProjection();
+                        applyDynamicInputRouting(audioManager, microphone);
+                        updateNotification(ambient, writtenSegments, false);
+                    }
+                    if (ambient) {
+                        if (isSystemInCall(audioManager)) {
+                            return true;
+                        }
+                        if (now - lastFolderPollAt >= 20_000L) {
+                            lastFolderPollAt = now;
+                            final Context appCtx = getApplicationContext();
+                            if (CallRecordingScanner.hasAuthorizedFolder(appCtx) && !IMPORTING_CALL.get()) {
+                                new Thread(() -> scanAndTranscribeNewCalls(appCtx), "periodic-call-scan").start();
+                            }
                         }
                     }
                 }
@@ -383,7 +618,26 @@ public final class VoiceRecordingService extends Service {
                 if (count <= 0) throw new IOException("麦克风读取中断");
                 filled += count;
                 if (filled < pcm.length) continue;
-                for (int i = 0; i < pcm.length; i++) frame[i] = pcm[i] / 32768.0f;
+
+                int pbRead = 0;
+                if (playbackRecord != null) {
+                    try {
+                        pbRead = playbackRecord.read(pbPcm, 0, pbPcm.length, AudioRecord.READ_NON_BLOCKING);
+                    } catch (Exception ignored) {
+                        pbRead = 0;
+                    }
+                }
+
+                for (int i = 0; i < pcm.length; i++) {
+                    float m = pcm[i] / 32768.0f;
+                    if (i < pbRead) {
+                        float p = pbPcm[i] / 32768.0f;
+                        float sum = m + p;
+                        frame[i] = sum > 1.0f ? 1.0f : (sum < -1.0f ? -1.0f : sum);
+                    } else {
+                        frame[i] = m;
+                    }
+                }
                 vad.acceptWaveform(frame);
 
                 boolean finalizedAny = false;
@@ -421,6 +675,18 @@ public final class VoiceRecordingService extends Service {
             return false;
         } finally {
             pendingPartial.set(null);
+            if (audioManager != null && deviceCallback != null) {
+                try { audioManager.unregisterAudioDeviceCallback(deviceCallback); } catch (Exception ignored) {}
+            }
+            clearBtCommRoute(audioManager);
+            if (playbackRecord != null) {
+                try {
+                    if (playbackRecord.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) playbackRecord.stop();
+                } catch (Exception ignored) {
+                } finally {
+                    playbackRecord.release();
+                }
+            }
             try {
                 if (microphone.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) microphone.stop();
             } catch (IllegalStateException ignored) {
@@ -495,7 +761,7 @@ public final class VoiceRecordingService extends Service {
                             if (isSystemInCall(audioManager)) {
                                 waitForCallEnd(audioManager);
                             } else {
-                                ambientStatusText = "麦克风暂被占用，等待自动恢复…";
+                                ambientStatusText = "音频设备切换或暂被占用，正在自动恢复…";
                                 for (int i = 0; i < 12 && !stopping; i++) {
                                     Thread.sleep(250);
                                 }
@@ -520,6 +786,8 @@ public final class VoiceRecordingService extends Service {
             Thread.currentThread().interrupt();
             error = "本机转写已结束。";
         } finally {
+            releaseProjection();
+            clearBtCommRoute(audioManager);
             if (vad != null) vad.release();
             if (wake.isHeld()) wake.release();
             new Handler(Looper.getMainLooper()).post(() -> {
@@ -528,6 +796,8 @@ public final class VoiceRecordingService extends Service {
                 finishing = false;
                 ambientMode = false;
                 inVoiceCall = false;
+                internalAudioActive = false;
+                activeRouteLabel = "";
                 ambientStatusText = "";
                 livePartialText = "";
                 stopSelf();
@@ -537,6 +807,7 @@ public final class VoiceRecordingService extends Service {
 
     @Override public void onDestroy() {
         stopping = true;
+        releaseProjection();
         super.onDestroy();
     }
 }

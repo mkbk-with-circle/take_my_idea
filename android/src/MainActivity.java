@@ -13,7 +13,9 @@ import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.graphics.drawable.StateListDrawable;
+import android.media.projection.MediaProjectionManager;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -33,6 +35,7 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -83,6 +86,8 @@ public final class MainActivity extends Activity {
     private static final int PICK_CALL_REC_DIR = 45;
     private static final int IMPORT_AUDIO_FILE = 46;
     private static final int PHONE_STATE_PERMISSION = 47;
+    private static final int REQUEST_MEDIA_PROJECTION = 48;
+    private static final int BLUETOOTH_PERMISSION = 49;
     private static final int MAX_DRAFT = 4000;
     private static final int MAX_NOTE_SEND = 12000;
     private static final int TAB_CAPTURE = 0;
@@ -110,7 +115,7 @@ public final class MainActivity extends Activity {
     // Ambient real-time transcription & separate organized notes tab views
     private Button ambientSubLiveBtn, ambientSubNotesBtn;
     private LinearLayout ambientLivePane, ambientNotesPane;
-    private Button ambientToggleBtn, ambientDayBtn, ambientExportBtn, ambientSendBtn;
+    private Button ambientToggleBtn, ambientInternalBtn, ambientBtMicBtn, ambientDayBtn, ambientExportBtn, ambientSendBtn;
     private Button callRecFolderBtn, callAutoNoteBtn, callRecImportFileBtn;
     private TextView ambientStatus, callRecStatusView, ambientFileMeta, ambientLivePartialView, ambientTranscriptView;
     private TextView notesMetaView;
@@ -120,7 +125,7 @@ public final class MainActivity extends Activity {
     private String selectedAmbientDay = "";
     private long lastRenderedAmbientVersion = -1;
     private long lastRenderedAmbientLength = -1;
-    private boolean syncingNotes, sendingNote;
+    private boolean syncingNotes, sendingNote, pendingAmbientStartAfterBt;
 
     // Capture tab views
     private FrameLayout micHalo;
@@ -420,9 +425,20 @@ public final class MainActivity extends Activity {
         heading.setLetterSpacing(0.03f);
         controlCard.addView(heading);
 
-        TextView subtitle = label("开启后持续实时转文字并按天保存；整理纪要与待办清单完全分开。", 12.5f, INK_MUTED);
+        TextView subtitle = label("开启后持续实时转文字并按天保存（无论外放、蓝牙或有线耳机均可采集手机内录与人声）；整理纪要与待办清单完全分开。", 12.5f, INK_MUTED);
         subtitle.setLineSpacing(dp(3), 1.0f);
         add(controlCard, subtitle, -2, 6);
+
+        LinearLayout routeRow = new LinearLayout(this);
+        routeRow.setGravity(Gravity.CENTER_VERTICAL);
+        ambientInternalBtn = chipButton("手机内录：开");
+        ambientInternalBtn.setOnClickListener(v -> toggleInternalAudioCapture());
+        ambientBtMicBtn = chipButton("耳机麦：自动");
+        ambientBtMicBtn.setOnClickListener(v -> toggleBtMicPreference());
+        addChip(routeRow, ambientInternalBtn, false);
+        addChip(routeRow, ambientBtMicBtn, true);
+        add(controlCard, routeRow, -2, 10);
+        updateAudioRouteChips();
 
         ambientToggleBtn = primaryButton("开启常驻听写");
         ambientToggleBtn.setOnClickListener(v -> toggleAmbientVoice());
@@ -1353,8 +1369,81 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private boolean isInternalCaptureEnabled() {
+        return Build.VERSION.SDK_INT >= 29 && saved.getBoolean("capture_internal_audio", true);
+    }
+
+    private boolean isBtMicEnabled() {
+        return saved.getBoolean("use_bt_mic", true);
+    }
+
+    private void updateAudioRouteChips() {
+        if (ambientInternalBtn != null) {
+            if (Build.VERSION.SDK_INT < 29) {
+                ambientInternalBtn.setVisibility(View.GONE);
+            } else {
+                ambientInternalBtn.setVisibility(View.VISIBLE);
+                boolean on = isInternalCaptureEnabled();
+                ambientInternalBtn.setText(on ? "手机内录：开" : "手机内录：关");
+                styleChip(ambientInternalBtn, on);
+            }
+        }
+        if (ambientBtMicBtn != null) {
+            boolean on = isBtMicEnabled();
+            ambientBtMicBtn.setText(on ? "耳机麦：自动" : "耳机麦：仅机身");
+            styleChip(ambientBtMicBtn, on);
+        }
+    }
+
+    private void toggleInternalAudioCapture() {
+        boolean next = !isInternalCaptureEnabled();
+        saved.edit().putBoolean("capture_internal_audio", next).apply();
+        updateAudioRouteChips();
+        if (VoiceRecordingService.active && VoiceRecordingService.ambientMode) {
+            Toast.makeText(this,
+                    next ? "已开启手机内录，请关闭并重新开启常驻听写以完成系统授权"
+                         : "已关闭手机内录，当前切换为仅麦克风采集",
+                    Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void toggleBtMicPreference() {
+        boolean next = !isBtMicEnabled();
+        saved.edit().putBoolean("use_bt_mic", next).apply();
+        updateAudioRouteChips();
+        if (next && Build.VERSION.SDK_INT >= 31
+                && checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+            pendingAmbientStartAfterBt = false;
+            saved.edit().putBoolean("bt_perm_asked", true).apply();
+            requestPermissions(new String[]{Manifest.permission.BLUETOOTH_CONNECT}, BLUETOOTH_PERMISSION);
+        }
+    }
+
     private void startAmbientVoice() {
-        if (!visible || VoiceRecordingService.active) return;
+        if (isDestroyed() || VoiceRecordingService.active) return;
+        if (Build.VERSION.SDK_INT >= 31 && isBtMicEnabled()
+                && !saved.getBoolean("bt_perm_asked", false)
+                && checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+            pendingAmbientStartAfterBt = true;
+            saved.edit().putBoolean("bt_perm_asked", true).apply();
+            requestPermissions(new String[]{Manifest.permission.BLUETOOTH_CONNECT}, BLUETOOTH_PERMISSION);
+            return;
+        }
+        if (isInternalCaptureEnabled()) {
+            MediaProjectionManager mpm = getSystemService(MediaProjectionManager.class);
+            if (mpm != null) {
+                try {
+                    startActivityForResult(mpm.createScreenCaptureIntent(), REQUEST_MEDIA_PROJECTION);
+                    return;
+                } catch (RuntimeException ignored) {
+                }
+            }
+        }
+        launchAmbientService(0, null);
+    }
+
+    private void launchAmbientService(int projResultCode, Intent projData) {
+        if (isDestroyed() || VoiceRecordingService.active) return;
         hideKeyboard();
         VoiceRecordingService.error = null;
         selectedAmbientDay = VoiceFiles.todayDateKey();
@@ -1362,6 +1451,10 @@ public final class MainActivity extends Activity {
         ending = true;
         try {
             Intent intent = new Intent(this, VoiceRecordingService.class).setAction(VoiceRecordingService.START_AMBIENT);
+            if (projResultCode == RESULT_OK && projData != null) {
+                intent.putExtra(VoiceRecordingService.EXTRA_PROJECTION_CODE, projResultCode);
+                intent.putExtra(VoiceRecordingService.EXTRA_PROJECTION_DATA, projData);
+            }
             startForegroundService(intent);
         } catch (RuntimeException error) {
             voiceLaunchDeadline = 0;
@@ -2015,6 +2108,11 @@ public final class MainActivity extends Activity {
         } else if (code == PHONE_STATE_PERMISSION) {
             CallWatchService.startIfEnabled(this);
             updateCallRecordingCardUi();
+        } else if (code == BLUETOOTH_PERMISSION) {
+            if (pendingAmbientStartAfterBt) {
+                pendingAmbientStartAfterBt = false;
+                startAmbientVoice();
+            }
         }
     }
 
@@ -2039,8 +2137,10 @@ public final class MainActivity extends Activity {
         } else if (listening && VoiceRecordingService.startedAt > 0) {
             long second = Math.max(0, (now - VoiceRecordingService.startedAt) / 1000);
             String live = VoiceRecordingService.livePartialText;
-            String timer = String.format(Locale.ROOT, "%02d:%02d:%02d · 已转写 %d 段",
-                    second / 3600, second / 60 % 60, second % 60, VoiceRecordingService.writtenSegments);
+            String route = VoiceRecordingService.activeRouteLabel.isEmpty()
+                    ? "" : (" · " + VoiceRecordingService.activeRouteLabel);
+            String timer = String.format(Locale.ROOT, "%02d:%02d:%02d%s · 已转写 %d 段",
+                    second / 3600, second / 60 % 60, second % 60, route, VoiceRecordingService.writtenSegments);
             voiceStatus.setText(live != null && !live.isEmpty() ? (timer + "\n" + live) : timer);
         } else if (listening || ending) {
             voiceStatus.setText("正在准备录音…");
@@ -2054,19 +2154,22 @@ public final class MainActivity extends Activity {
 
         // Update ambient page status and live transcript view
         if (ambientStatus != null) {
+            updateAudioRouteChips();
             if (ambientOn && (VoiceRecordingService.finishing || stopPressed)) {
                 ambientStatus.setText("正在收尾并保存最后一段文字…");
             } else if (ambientOn && VoiceRecordingService.startedAt > 0) {
                 long sec = Math.max(0, (now - VoiceRecordingService.startedAt) / 1000);
                 String stateLabel = VoiceRecordingService.ambientStatusText.isEmpty() ? "持续监听中" : VoiceRecordingService.ambientStatusText;
-                ambientStatus.setText(String.format(Locale.ROOT, "%s · %02d:%02d:%02d · 已实时记录 %d 段",
-                        stateLabel, sec / 3600, sec / 60 % 60, sec % 60, VoiceRecordingService.writtenSegments));
+                String route = (!VoiceRecordingService.inVoiceCall && !VoiceRecordingService.activeRouteLabel.isEmpty())
+                        ? ("（" + VoiceRecordingService.activeRouteLabel + "）") : "";
+                ambientStatus.setText(String.format(Locale.ROOT, "%s%s · %02d:%02d:%02d · 已实时记录 %d 段",
+                        stateLabel, route, sec / 3600, sec / 60 % 60, sec % 60, VoiceRecordingService.writtenSegments));
             } else if (ambientOn || (ending && activeTab == TAB_AMBIENT)) {
                 ambientStatus.setText("正在启动常驻听写…");
             } else if (VoiceRecordingService.error != null && activeTab == TAB_AMBIENT) {
                 ambientStatus.setText(VoiceRecordingService.error);
             } else {
-                ambientStatus.setText("当前未开启 · 开启后不关闭将一直监听人声并记录文字");
+                ambientStatus.setText("当前未开启 · 支持手机媒体内录与蓝牙/有线/机身全设备收音");
             }
             if (activeTab == TAB_AMBIENT && ambientSubTab == AMBIENT_SUB_LIVE) {
                 updateCallRecordingCardUi();
@@ -2156,6 +2259,15 @@ public final class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int code, int result, Intent data) {
         super.onActivityResult(code, result, data);
+        if (code == REQUEST_MEDIA_PROJECTION) {
+            if (result == RESULT_OK && data != null) {
+                launchAmbientService(result, data);
+            } else {
+                Toast.makeText(this, "未授权手机内录，当前仅监听麦克风（含耳机麦）", Toast.LENGTH_SHORT).show();
+                launchAmbientService(0, null);
+            }
+            return;
+        }
         if (result != RESULT_OK || data == null || data.getData() == null) return;
         if (code == PICK_CALL_REC_DIR) {
             Uri treeUri = data.getData();
