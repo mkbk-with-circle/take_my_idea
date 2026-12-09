@@ -49,8 +49,11 @@ import java.util.concurrent.atomic.AtomicReference;
 public final class VoiceRecordingService extends Service {
     static final String STOP = "net.thoughttodo.app.STOP_VOICE";
     static final String START_AMBIENT = "net.thoughttodo.app.START_AMBIENT";
+    static final String ATTACH_PROJECTION = "net.thoughttodo.app.ATTACH_PROJECTION";
     static final String EXTRA_PROJECTION_CODE = "projection_result_code";
     static final String EXTRA_PROJECTION_DATA = "projection_result_data";
+    static final String PREF_CAPTURE_INTERNAL = "capture_internal_audio_v2";
+    static final String PREF_FORCE_BT_MIC = "force_bt_sco_mic";
     private static final String PREF_AMBIENT_ON = "ambient_listening_on";
     private static final String CHANNEL = "voice_capture";
     private static final int NOTIFICATION = 76;
@@ -165,14 +168,27 @@ public final class VoiceRecordingService extends Service {
         boolean wantAmbient = (intent != null && START_AMBIENT.equals(intent.getAction()))
                 || (intent == null && prefs.getBoolean(PREF_AMBIENT_ON, false));
 
-        if (captureThread != null) {
-            return ambientMode ? START_STICKY : START_NOT_STICKY;
-        }
-
         int projCode = intent != null ? intent.getIntExtra(EXTRA_PROJECTION_CODE, 0) : 0;
         Intent projData = intent != null ? intent.getParcelableExtra(EXTRA_PROJECTION_DATA) : null;
         boolean hasProjectionGrant = Build.VERSION.SDK_INT >= 29
                 && projCode == Activity.RESULT_OK && projData != null;
+
+        if (captureThread != null) {
+            if (hasProjectionGrant && intent != null && ATTACH_PROJECTION.equals(intent.getAction())) {
+                try {
+                    if (Build.VERSION.SDK_INT >= 30) {
+                        int fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                                | ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION;
+                        startForeground(NOTIFICATION, notification(ambientMode, writtenSegments, inVoiceCall), fgsType);
+                    }
+                    releaseProjection();
+                    initMediaProjection(projCode, projData);
+                } catch (RuntimeException e) {
+                    android.util.Log.w("ThoughtTodoVoice", "Live attach MediaProjection failed", e);
+                }
+            }
+            return ambientMode ? START_STICKY : START_NOT_STICKY;
+        }
 
         error = null;
         ambientMode = wantAmbient;
@@ -288,14 +304,19 @@ public final class VoiceRecordingService extends Service {
         }
     }
 
-    /** Routes microphone input dynamically to Bluetooth / USB / Wired headset or built-in mic. */
+    /**
+     * Routes microphone input without disrupting ongoing Bluetooth A2DP stereo music by default.
+     * Wired/USB headsets do not conflict with stereo playback and auto-switch immediately;
+     * Bluetooth SCO/HFP mic is only activated if the user explicitly opted into PREF_FORCE_BT_MIC.
+     */
     private String applyDynamicInputRouting(AudioManager am, AudioRecord micRecord) {
         if (am == null || micRecord == null) return "手机麦";
         SharedPreferences prefs = getSharedPreferences("thought_todo", MODE_PRIVATE);
-        boolean allowBtMic = prefs.getBoolean("use_bt_mic", true);
+        boolean allowBtMic = prefs.getBoolean(PREF_FORCE_BT_MIC, false);
 
         AudioDeviceInfo wiredOrUsb = null;
         AudioDeviceInfo btInput = null;
+        boolean hasBtA2dpOutput = false;
         try {
             AudioDeviceInfo[] inputs = am.getDevices(AudioManager.GET_DEVICES_INPUTS);
             for (AudioDeviceInfo dev : inputs) {
@@ -311,10 +332,20 @@ public final class VoiceRecordingService extends Service {
                     btInput = dev;
                 }
             }
+            AudioDeviceInfo[] outputs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS);
+            for (AudioDeviceInfo out : outputs) {
+                int t = out.getType();
+                if (t == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+                        || t == AudioDeviceInfo.TYPE_BLE_HEADSET
+                        || t == AudioDeviceInfo.TYPE_BLE_SPEAKER) {
+                    hasBtA2dpOutput = true;
+                    break;
+                }
+            }
         } catch (Exception ignored) {
         }
 
-        String micLabel = "手机麦";
+        String micLabel = hasBtA2dpOutput ? "手机麦·不打断蓝牙音乐" : "手机麦";
         try {
             if (wiredOrUsb != null) {
                 clearBtCommRoute(am);
@@ -322,15 +353,14 @@ public final class VoiceRecordingService extends Service {
                 int t = wiredOrUsb.getType();
                 micLabel = (t == AudioDeviceInfo.TYPE_USB_HEADSET || t == AudioDeviceInfo.TYPE_USB_DEVICE)
                         ? "USB耳机麦" : "有线耳机麦";
-            } else if (btInput != null) {
+            } else if (allowBtMic && btInput != null) {
                 boolean routed = enableBtCommRoute(am);
                 if (Build.VERSION.SDK_INT >= 28) micRecord.setPreferredDevice(btInput);
                 micLabel = routed || btInput.getType() == AudioDeviceInfo.TYPE_BLE_HEADSET
-                        ? "蓝牙耳机麦" : "手机麦";
+                        ? "蓝牙耳机麦" : micLabel;
             } else {
                 clearBtCommRoute(am);
                 if (Build.VERSION.SDK_INT >= 28) micRecord.setPreferredDevice(null);
-                micLabel = "手机麦";
             }
         } catch (Exception ignored) {
         }
@@ -574,7 +604,7 @@ public final class VoiceRecordingService extends Service {
             }
 
             SharedPreferences livePrefs = getSharedPreferences("thought_todo", MODE_PRIVATE);
-            boolean lastAllowBtMic = livePrefs.getBoolean("use_bt_mic", true);
+            boolean lastAllowBtMic = livePrefs.getBoolean(PREF_FORCE_BT_MIC, false);
             if (startedAt == 0) startedAt = SystemClock.elapsedRealtime();
             if (ambient) {
                 inVoiceCall = false;
@@ -586,17 +616,22 @@ public final class VoiceRecordingService extends Service {
                 long now = SystemClock.elapsedRealtime();
                 if (now - lastCallCheckAt >= 900L) {
                     lastCallCheckAt = now;
-                    boolean curAllowBtMic = livePrefs.getBoolean("use_bt_mic", true);
+                    boolean curAllowBtMic = livePrefs.getBoolean(PREF_FORCE_BT_MIC, false);
                     if (curAllowBtMic != lastAllowBtMic) {
                         lastAllowBtMic = curAllowBtMic;
                         applyDynamicInputRouting(audioManager, microphone);
                         updateNotification(ambient, writtenSegments, false);
                     }
-                    if (playbackRecord != null && !livePrefs.getBoolean("capture_internal_audio", true)) {
+                    boolean wantInternal = livePrefs.getBoolean(PREF_CAPTURE_INTERNAL, false);
+                    if (playbackRecord != null && !wantInternal) {
                         try { playbackRecord.stop(); } catch (Exception ignored) {}
                         try { playbackRecord.release(); } catch (Exception ignored) {}
                         playbackRecord = null;
                         releaseProjection();
+                        applyDynamicInputRouting(audioManager, microphone);
+                        updateNotification(ambient, writtenSegments, false);
+                    } else if (playbackRecord == null && wantInternal && mediaProjection != null) {
+                        playbackRecord = openInternalPlaybackRecord();
                         applyDynamicInputRouting(audioManager, microphone);
                         updateNotification(ambient, writtenSegments, false);
                     }

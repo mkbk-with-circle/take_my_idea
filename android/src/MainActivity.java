@@ -13,6 +13,7 @@ import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.graphics.drawable.StateListDrawable;
+import android.media.projection.MediaProjectionConfig;
 import android.media.projection.MediaProjectionManager;
 import android.net.Uri;
 import android.os.Build;
@@ -125,7 +126,7 @@ public final class MainActivity extends Activity {
     private String selectedAmbientDay = "";
     private long lastRenderedAmbientVersion = -1;
     private long lastRenderedAmbientLength = -1;
-    private boolean syncingNotes, sendingNote, pendingAmbientStartAfterBt;
+    private boolean syncingNotes, sendingNote, pendingAmbientStartAfterBt, pendingLiveAttachProjection;
 
     // Capture tab views
     private FrameLayout micHalo;
@@ -425,15 +426,15 @@ public final class MainActivity extends Activity {
         heading.setLetterSpacing(0.03f);
         controlCard.addView(heading);
 
-        TextView subtitle = label("开启后持续实时转文字并按天保存（无论外放、蓝牙或有线耳机均可采集手机内录与人声）；整理纪要与待办清单完全分开。", 12.5f, INK_MUTED);
+        TextView subtitle = label("开启后无弹窗静默常驻，不打断蓝牙耳机听歌或正常使用；来电与微信通话挂断自动转写；仅需录制手机视频/网课原声时再点「手机内录」。", 12.5f, INK_MUTED);
         subtitle.setLineSpacing(dp(3), 1.0f);
         add(controlCard, subtitle, -2, 6);
 
         LinearLayout routeRow = new LinearLayout(this);
         routeRow.setGravity(Gravity.CENTER_VERTICAL);
-        ambientInternalBtn = chipButton("手机内录：开");
+        ambientInternalBtn = chipButton("手机内录：关");
         ambientInternalBtn.setOnClickListener(v -> toggleInternalAudioCapture());
-        ambientBtMicBtn = chipButton("耳机麦：自动");
+        ambientBtMicBtn = chipButton("蓝牙保音乐");
         ambientBtMicBtn.setOnClickListener(v -> toggleBtMicPreference());
         addChip(routeRow, ambientInternalBtn, false);
         addChip(routeRow, ambientBtMicBtn, true);
@@ -489,7 +490,7 @@ public final class MainActivity extends Activity {
         callRecFolderBtn.setOnLongClickListener(v -> { promptAuthorizeCallFolder(); return true; });
         callAutoNoteBtn = pillButton("自动纪要：开", false);
         callAutoNoteBtn.setOnClickListener(v -> toggleCallAutoOrganize());
-        callRecImportFileBtn = pillButton("导入音频", false);
+        callRecImportFileBtn = pillButton("导入", false);
         callRecImportFileBtn.setOnClickListener(v -> pickAudioFileToTranscribe());
 
         callActions.addView(callRecFolderBtn, new LinearLayout.LayoutParams(-2, -2));
@@ -1370,11 +1371,18 @@ public final class MainActivity extends Activity {
     }
 
     private boolean isInternalCaptureEnabled() {
-        return Build.VERSION.SDK_INT >= 29 && saved.getBoolean("capture_internal_audio", true);
+        return Build.VERSION.SDK_INT >= 29 && saved.getBoolean(VoiceRecordingService.PREF_CAPTURE_INTERNAL, false);
     }
 
     private boolean isBtMicEnabled() {
-        return saved.getBoolean("use_bt_mic", true);
+        return saved.getBoolean(VoiceRecordingService.PREF_FORCE_BT_MIC, false);
+    }
+
+    private Intent buildProjectionConsentIntent(MediaProjectionManager mpm) {
+        if (Build.VERSION.SDK_INT >= 34) {
+            return mpm.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay());
+        }
+        return mpm.createScreenCaptureIntent();
     }
 
     private void updateAudioRouteChips() {
@@ -1383,44 +1391,64 @@ public final class MainActivity extends Activity {
                 ambientInternalBtn.setVisibility(View.GONE);
             } else {
                 ambientInternalBtn.setVisibility(View.VISIBLE);
-                boolean on = isInternalCaptureEnabled();
-                ambientInternalBtn.setText(on ? "手机内录：开" : "手机内录：关");
+                boolean runningWithInternal = VoiceRecordingService.active
+                        && VoiceRecordingService.ambientMode
+                        && VoiceRecordingService.internalAudioActive;
+                boolean on = runningWithInternal || isInternalCaptureEnabled();
+                ambientInternalBtn.setText(on ? "手机内录：开" : "手机内录：按需");
                 styleChip(ambientInternalBtn, on);
             }
         }
         if (ambientBtMicBtn != null) {
-            boolean on = isBtMicEnabled();
-            ambientBtMicBtn.setText(on ? "耳机麦：自动" : "耳机麦：仅机身");
-            styleChip(ambientBtMicBtn, on);
+            boolean forceBt = isBtMicEnabled();
+            ambientBtMicBtn.setText(forceBt ? "强制蓝牙麦" : "蓝牙保音乐");
+            styleChip(ambientBtMicBtn, forceBt);
         }
     }
 
     private void toggleInternalAudioCapture() {
-        boolean next = !isInternalCaptureEnabled();
-        saved.edit().putBoolean("capture_internal_audio", next).apply();
+        if (Build.VERSION.SDK_INT < 29) return;
+        boolean ambientRunning = VoiceRecordingService.active && VoiceRecordingService.ambientMode;
+        boolean currentlyOn = (ambientRunning && VoiceRecordingService.internalAudioActive) || isInternalCaptureEnabled();
+        boolean next = !currentlyOn;
+        saved.edit().putBoolean(VoiceRecordingService.PREF_CAPTURE_INTERNAL, next).apply();
         updateAudioRouteChips();
-        if (VoiceRecordingService.active && VoiceRecordingService.ambientMode) {
-            Toast.makeText(this,
-                    next ? "已开启手机内录，请关闭并重新开启常驻听写以完成系统授权"
-                         : "已关闭手机内录，当前切换为仅麦克风采集",
-                    Toast.LENGTH_SHORT).show();
+        if (ambientRunning && next && !VoiceRecordingService.internalAudioActive) {
+            MediaProjectionManager mpm = getSystemService(MediaProjectionManager.class);
+            if (mpm != null) {
+                try {
+                    pendingLiveAttachProjection = true;
+                    startActivityForResult(buildProjectionConsentIntent(mpm), REQUEST_MEDIA_PROJECTION);
+                    return;
+                } catch (RuntimeException ignored) {
+                    pendingLiveAttachProjection = false;
+                }
+            }
+        } else if (ambientRunning && !next) {
+            Toast.makeText(this, "已关闭手机内录，继续无感后台监听麦克风", Toast.LENGTH_SHORT).show();
         }
     }
 
     private void toggleBtMicPreference() {
         boolean next = !isBtMicEnabled();
-        saved.edit().putBoolean("use_bt_mic", next).apply();
+        saved.edit().putBoolean(VoiceRecordingService.PREF_FORCE_BT_MIC, next).apply();
         updateAudioRouteChips();
-        if (next && Build.VERSION.SDK_INT >= 31
-                && checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
-            pendingAmbientStartAfterBt = false;
-            saved.edit().putBoolean("bt_perm_asked", true).apply();
-            requestPermissions(new String[]{Manifest.permission.BLUETOOTH_CONNECT}, BLUETOOTH_PERMISSION);
+        if (next) {
+            Toast.makeText(this, "已强制启用蓝牙耳机麦（蓝牙协议切通话模式会暂停耳机音乐）", Toast.LENGTH_SHORT).show();
+            if (Build.VERSION.SDK_INT >= 31
+                    && checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+                pendingAmbientStartAfterBt = false;
+                saved.edit().putBoolean("bt_perm_asked", true).apply();
+                requestPermissions(new String[]{Manifest.permission.BLUETOOTH_CONNECT}, BLUETOOTH_PERMISSION);
+            }
+        } else {
+            Toast.makeText(this, "已恢复蓝牙音乐优先（不打断耳机听歌，有线耳机与机身麦自动收音）", Toast.LENGTH_SHORT).show();
         }
     }
 
     private void startAmbientVoice() {
         if (isDestroyed() || VoiceRecordingService.active) return;
+        pendingLiveAttachProjection = false;
         if (Build.VERSION.SDK_INT >= 31 && isBtMicEnabled()
                 && !saved.getBoolean("bt_perm_asked", false)
                 && checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
@@ -1433,7 +1461,7 @@ public final class MainActivity extends Activity {
             MediaProjectionManager mpm = getSystemService(MediaProjectionManager.class);
             if (mpm != null) {
                 try {
-                    startActivityForResult(mpm.createScreenCaptureIntent(), REQUEST_MEDIA_PROJECTION);
+                    startActivityForResult(buildProjectionConsentIntent(mpm), REQUEST_MEDIA_PROJECTION);
                     return;
                 } catch (RuntimeException ignored) {
                 }
@@ -2169,7 +2197,7 @@ public final class MainActivity extends Activity {
             } else if (VoiceRecordingService.error != null && activeTab == TAB_AMBIENT) {
                 ambientStatus.setText(VoiceRecordingService.error);
             } else {
-                ambientStatus.setText("当前未开启 · 支持手机媒体内录与蓝牙/有线/机身全设备收音");
+                ambientStatus.setText("当前未开启 · 一键无弹窗静默开启，不打断蓝牙耳机音乐");
             }
             if (activeTab == TAB_AMBIENT && ambientSubTab == AMBIENT_SUB_LIVE) {
                 updateCallRecordingCardUi();
@@ -2260,11 +2288,24 @@ public final class MainActivity extends Activity {
     protected void onActivityResult(int code, int result, Intent data) {
         super.onActivityResult(code, result, data);
         if (code == REQUEST_MEDIA_PROJECTION) {
+            boolean liveAttach = pendingLiveAttachProjection;
+            pendingLiveAttachProjection = false;
             if (result == RESULT_OK && data != null) {
-                launchAmbientService(result, data);
+                if (liveAttach && VoiceRecordingService.active && VoiceRecordingService.ambientMode) {
+                    Intent attach = new Intent(this, VoiceRecordingService.class)
+                            .setAction(VoiceRecordingService.ATTACH_PROJECTION)
+                            .putExtra(VoiceRecordingService.EXTRA_PROJECTION_CODE, result)
+                            .putExtra(VoiceRecordingService.EXTRA_PROJECTION_DATA, data);
+                    startForegroundService(attach);
+                } else {
+                    launchAmbientService(result, data);
+                }
             } else {
-                Toast.makeText(this, "未授权手机内录，当前仅监听麦克风（含耳机麦）", Toast.LENGTH_SHORT).show();
-                launchAmbientService(0, null);
+                saved.edit().putBoolean(VoiceRecordingService.PREF_CAPTURE_INTERNAL, false).apply();
+                updateAudioRouteChips();
+                if (!liveAttach) {
+                    launchAmbientService(0, null);
+                }
             }
             return;
         }
@@ -2460,6 +2501,11 @@ public final class MainActivity extends Activity {
         super.onStart();
         visible = true;
         dateCaption.setText(formatTodayHeader());
+        if (saved.getBoolean("ambient_listening_on", false)
+                && !VoiceRecordingService.active
+                && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            launchAmbientService(0, null);
+        }
         refreshVoice();
         checkLatest();
         renderLocalTodoList();
@@ -2572,12 +2618,13 @@ public final class MainActivity extends Activity {
         button.setMinimumHeight(dp(32));
         button.setMinWidth(0);
         button.setMinimumWidth(0);
+        button.setSingleLine(true);
         button.setStateListAnimator(null);
         button.setText(text);
-        button.setTextSize(12.5f);
+        button.setTextSize(12f);
         button.setTypeface(Typeface.create(solid ? "sans-serif-medium" : "sans-serif", Typeface.NORMAL));
         button.setAllCaps(false);
-        button.setPadding(dp(13), dp(5), dp(13), dp(5));
+        button.setPadding(dp(11), dp(5), dp(11), dp(5));
         button.setBackground(ripple(solid ? INK : CARD, 16, solid ? 0 : HAIRLINE));
         button.setTextColor(solid ? Color.WHITE : INK_SECONDARY);
         return button;
@@ -2602,6 +2649,7 @@ public final class MainActivity extends Activity {
         button.setMinimumHeight(dp(29));
         button.setMinWidth(0);
         button.setMinimumWidth(0);
+        button.setSingleLine(true);
         button.setStateListAnimator(null);
         button.setText(text);
         button.setTextSize(12);
