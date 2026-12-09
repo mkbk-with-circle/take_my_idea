@@ -29,12 +29,29 @@ final class AudioFileTranscriber {
         void onProgress(int percent, int segmentsCount);
     }
 
+    static final class Result {
+        final int segmentsCount;
+        final String timeRange;
+        final String transcriptText;
+
+        Result(int segmentsCount, String timeRange, String transcriptText) {
+            this.segmentsCount = segmentsCount;
+            this.timeRange = timeRange;
+            this.transcriptText = transcriptText;
+        }
+    }
+
     private static final TimeZone BEIJING = TimeZone.getTimeZone("Asia/Shanghai");
 
     private AudioFileTranscriber() {}
 
     static int transcribeToAmbient(Context context, Uri uri, String sourceLabel,
                                    long fileLastModifiedMs, ProgressListener listener) throws IOException {
+        return transcribeToAmbientDetailed(context, uri, sourceLabel, fileLastModifiedMs, listener).segmentsCount;
+    }
+
+    static Result transcribeToAmbientDetailed(Context context, Uri uri, String sourceLabel,
+                                              long fileLastModifiedMs, ProgressListener listener) throws IOException {
         ParcelFileDescriptor pfd = context.getContentResolver().openFileDescriptor(uri, "r");
         if (pfd == null) throw new IOException("无法打开音频文件");
 
@@ -82,6 +99,8 @@ final class AudioFileTranscriber {
             String durLabel = durationUs > 0 ? formatDuration(durationUs / 1_000_000L) : "";
             String header = "── " + sourceLabel + (durLabel.isEmpty() ? "" : "（" + durLabel + "）") + " ──";
             VoiceFiles.appendAmbientLineAt(context, startWallMs, header);
+            StringBuilder collected = new StringBuilder();
+            String timeRange = formatTimeRange(startWallMs, endWallMs);
 
             Resampler resampler = new Resampler(srcRate, LocalSpeech.SAMPLE_RATE);
             float[] vadFrame = new float[LocalSpeech.FRAME_SAMPLES];
@@ -149,7 +168,7 @@ final class AudioFileTranscriber {
                             if (vadFilled == LocalSpeech.FRAME_SAMPLES) {
                                 vad.acceptWaveform(vadFrame);
                                 vadFilled = 0;
-                                writtenSegments += drainVadSegments(context, vad, recognizer, startWallMs, total16kSamples);
+                                writtenSegments += drainVadSegments(context, vad, recognizer, startWallMs, total16kSamples, collected);
                             }
                         }
 
@@ -173,13 +192,13 @@ final class AudioFileTranscriber {
                 vad.acceptWaveform(vadFrame);
             }
             vad.flush();
-            writtenSegments += drainVadSegments(context, vad, recognizer, startWallMs, total16kSamples);
+            writtenSegments += drainVadSegments(context, vad, recognizer, startWallMs, total16kSamples, collected);
 
             if (writtenSegments == 0) {
                 VoiceFiles.appendAmbientLineAt(context, endWallMs, "（该段通话录音未识别出有效人声）");
             }
             if (listener != null) listener.onProgress(100, writtenSegments);
-            return writtenSegments;
+            return new Result(writtenSegments, timeRange, collected.toString().trim());
         } finally {
             if (codec != null) {
                 try { codec.stop(); } catch (Exception ignored) {}
@@ -193,8 +212,10 @@ final class AudioFileTranscriber {
     }
 
     private static int drainVadSegments(Context context, Vad vad, OfflineRecognizer recognizer,
-                                        long startWallMs, long current16kSamples) throws IOException {
+                                        long startWallMs, long current16kSamples, StringBuilder collected) throws IOException {
         int count = 0;
+        SimpleDateFormat timeFmt = new SimpleDateFormat("HH:mm:ss", Locale.ROOT);
+        timeFmt.setTimeZone(BEIJING);
         while (!vad.empty()) {
             float[] samples = vad.front().getSamples();
             vad.pop();
@@ -204,11 +225,26 @@ final class AudioFileTranscriber {
                     long segStartSamples = Math.max(0L, current16kSamples - samples.length);
                     long segWallMs = startWallMs + (segStartSamples * 1000L) / LocalSpeech.SAMPLE_RATE;
                     VoiceFiles.appendAmbientLineAt(context, segWallMs, text);
+                    if (collected != null && collected.length() < 12000) {
+                        collected.append("[").append(timeFmt.format(new Date(segWallMs))).append("] ")
+                                .append(text.trim()).append("\n");
+                    }
                     count++;
                 }
             }
         }
         return count;
+    }
+
+    private static String formatTimeRange(long startMs, long endMs) {
+        SimpleDateFormat dayFmt = new SimpleDateFormat("yyyy-MM-dd", Locale.ROOT);
+        dayFmt.setTimeZone(BEIJING);
+        SimpleDateFormat hmFmt = new SimpleDateFormat("HH:mm", Locale.ROOT);
+        hmFmt.setTimeZone(BEIJING);
+        String day = dayFmt.format(new Date(startMs));
+        String s = hmFmt.format(new Date(startMs));
+        String e = hmFmt.format(new Date(Math.max(startMs, endMs)));
+        return s.equals(e) ? (day + " " + s) : (day + " " + s + "–" + e);
     }
 
     private static float[] extractMonoFloats(ByteBuffer buf, int byteCount, int channels, int encoding) {

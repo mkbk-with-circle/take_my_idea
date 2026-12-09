@@ -24,10 +24,13 @@ import android.os.SystemClock;
 import com.k2fsa.sherpa.onnx.OfflineRecognizer;
 import com.k2fsa.sherpa.onnx.Vad;
 
+import org.json.JSONObject;
+
 import java.io.BufferedWriter;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ExecutionException;
@@ -76,6 +79,13 @@ public final class VoiceRecordingService extends Service {
     static int scanAndTranscribeNewCalls(Context appContext) {
         if (!CallRecordingScanner.hasAuthorizedFolder(appContext)) return 0;
         if (!IMPORTING_CALL.compareAndSet(false, true)) return 0;
+        SharedPreferences prefs = appContext.getSharedPreferences("thought_todo", Context.MODE_PRIVATE);
+        boolean autoOrganize = prefs.getBoolean("call_auto_organize", true);
+        String origin = prefs.getString("origin", AppConfig.DEFAULT_ORIGIN);
+        if (origin.isEmpty()) origin = AppConfig.DEFAULT_ORIGIN;
+        String token = prefs.getString("token", AppConfig.DEFAULT_API_KEY);
+        if (token.isEmpty()) token = AppConfig.DEFAULT_API_KEY;
+
         int importedFiles = 0;
         try {
             List<CallRecordingScanner.AudioEntry> entries = CallRecordingScanner.findNewRecordings(appContext);
@@ -83,16 +93,32 @@ public final class VoiceRecordingService extends Service {
                 callImportStatus = "正在离线转写" + entry.sourceLabel + "…";
                 ambientVersion++;
                 try {
-                    int segs = AudioFileTranscriber.transcribeToAmbient(
+                    AudioFileTranscriber.Result res = AudioFileTranscriber.transcribeToAmbientDetailed(
                             appContext, entry.uri, entry.sourceLabel, entry.lastModified,
                             (pct, count) -> {
                                 callImportStatus = "正在离线转写" + entry.sourceLabel + "（" + pct + "% · " + count + "段）";
                                 ambientVersion++;
                             });
                     CallRecordingScanner.markImported(appContext, entry.docId, entry.lastModified);
-                    writtenSegments += segs;
+                    writtenSegments += res.segmentsCount;
                     importedFiles++;
-                    callImportStatus = "已自动转写" + entry.sourceLabel + "（" + segs + "段）";
+                    boolean organized = false;
+                    if (autoOrganize && res.segmentsCount > 0 && !res.transcriptText.isEmpty()
+                            && !origin.isEmpty() && !token.isEmpty()) {
+                        try {
+                            String noteText = "【" + entry.sourceLabel + "】\n" + res.transcriptText;
+                            if (noteText.length() > 12000) noteText = noteText.substring(0, 12000);
+                            JSONObject body = new JSONObject()
+                                    .put("request_id", "call-" + UUID.randomUUID().toString())
+                                    .put("time_range", res.timeRange)
+                                    .put("text", noteText);
+                            Api.post(origin, "/api/notes/organize", token, body);
+                            organized = true;
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    callImportStatus = "已自动转写" + entry.sourceLabel + "（" + res.segmentsCount + "段）"
+                            + (organized ? " · 已自动生成纪要" : "");
                     ambientVersion++;
                 } catch (Exception e) {
                     android.util.Log.w("ThoughtTodoVoice", "Failed to transcribe call recording: " + entry.name, e);

@@ -82,6 +82,7 @@ public final class MainActivity extends Activity {
     private static final int MIC_PERMISSION_AMBIENT = 44;
     private static final int PICK_CALL_REC_DIR = 45;
     private static final int IMPORT_AUDIO_FILE = 46;
+    private static final int PHONE_STATE_PERMISSION = 47;
     private static final int MAX_DRAFT = 4000;
     private static final int MAX_NOTE_SEND = 12000;
     private static final int TAB_CAPTURE = 0;
@@ -110,7 +111,7 @@ public final class MainActivity extends Activity {
     private Button ambientSubLiveBtn, ambientSubNotesBtn;
     private LinearLayout ambientLivePane, ambientNotesPane;
     private Button ambientToggleBtn, ambientDayBtn, ambientExportBtn, ambientSendBtn;
-    private Button callRecFolderBtn, callRecImportFileBtn;
+    private Button callRecFolderBtn, callAutoNoteBtn, callRecImportFileBtn;
     private TextView ambientStatus, callRecStatusView, ambientFileMeta, ambientLivePartialView, ambientTranscriptView;
     private TextView notesMetaView;
     private Button notesRefreshBtn;
@@ -249,6 +250,8 @@ public final class MainActivity extends Activity {
         renderAmbientTranscript(true);
         renderNotesList();
         updateControls();
+        CallWatchService.startIfEnabled(this);
+        CallTranscribeJobService.schedulePeriodic(this);
     }
 
     @Override
@@ -449,13 +452,13 @@ public final class MainActivity extends Activity {
         actions.addView(ambientSendBtn, sendAmbParams);
         add(controlCard, actions, -2, 14);
 
-        // Dual-party call recording integration card (Xiaomi HyperOS call_rec + app_rec + manual import)
+        // Dual-party call recording integration card (auto-triggered on incoming/outgoing phone & WeChat calls)
         LinearLayout callCard = column();
         callCard.setBackground(surface(STONE, 18, HAIRLINE));
         callCard.setPadding(dp(16), dp(13), dp(16), dp(13));
         add(ambientLivePane, callCard, -2, 12);
 
-        TextView callTitle = label("通话双端转写（电话 / 微信语音）", 13, INK);
+        TextView callTitle = label("来电 / 微信通话自动录音转写", 13, INK);
         callTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         callCard.addView(callTitle);
 
@@ -465,14 +468,22 @@ public final class MainActivity extends Activity {
 
         LinearLayout callActions = new LinearLayout(this);
         callActions.setGravity(Gravity.CENTER_VERTICAL);
-        callRecFolderBtn = pillButton("授权录音目录", true);
+        callRecFolderBtn = pillButton("开启自动触发", true);
         callRecFolderBtn.setOnClickListener(v -> handleCallFolderButton());
         callRecFolderBtn.setOnLongClickListener(v -> { promptAuthorizeCallFolder(); return true; });
+        callAutoNoteBtn = pillButton("自动纪要：开", false);
+        callAutoNoteBtn.setOnClickListener(v -> toggleCallAutoOrganize());
         callRecImportFileBtn = pillButton("导入音频", false);
         callRecImportFileBtn.setOnClickListener(v -> pickAudioFileToTranscribe());
+
         callActions.addView(callRecFolderBtn, new LinearLayout.LayoutParams(-2, -2));
+        LinearLayout.LayoutParams autoLp = new LinearLayout.LayoutParams(-2, -2);
+        autoLp.setMarginStart(dp(7));
+        callActions.addView(callAutoNoteBtn, autoLp);
+        View callSp = new View(this);
+        callActions.addView(callSp, new LinearLayout.LayoutParams(0, 1, 1));
         LinearLayout.LayoutParams impLp = new LinearLayout.LayoutParams(-2, -2);
-        impLp.setMarginStart(dp(8));
+        impLp.setMarginStart(dp(7));
         callActions.addView(callRecImportFileBtn, impLp);
         add(callCard, callActions, -2, 10);
 
@@ -547,7 +558,20 @@ public final class MainActivity extends Activity {
         } else {
             main.removeCallbacks(pendingNotesRefresh);
             renderAmbientTranscript(true);
+            triggerQuietCallScan();
         }
+    }
+
+    private void triggerQuietCallScan() {
+        if (!CallRecordingScanner.hasAuthorizedFolder(this) || VoiceRecordingService.IMPORTING_CALL.get()) return;
+        final android.content.Context appCtx = getApplicationContext();
+        new Thread(() -> {
+            if (VoiceRecordingService.scanAndTranscribeNewCalls(appCtx) > 0) {
+                main.post(() -> {
+                    if (!isDestroyed()) renderAmbientTranscript(true);
+                });
+            }
+        }, "tab-call-scan").start();
     }
 
     private ScrollView buildTodoPage(int maxWidth) {
@@ -1761,21 +1785,36 @@ public final class MainActivity extends Activity {
     private void updateCallRecordingCardUi() {
         if (callRecStatusView == null || callRecFolderBtn == null) return;
         boolean authorized = CallRecordingScanner.hasAuthorizedFolder(this);
+        boolean autoWatch = CallWatchService.isEnabled(this);
+        boolean autoNote = saved.getBoolean("call_auto_organize", true);
         String progress = VoiceRecordingService.callImportStatus;
         if (!authorized) {
-            callRecStatusView.setText("开启小米「电话自动录音」与「录音机→应用通话录音」并授权目录后，通话挂断将自动离线转写双方对话。");
-            callRecFolderBtn.setText("授权录音目录");
+            callRecStatusView.setText("平时无需开着常驻听写。完成一次设置后，每次打电话或微信语音都会自动开启双端录音并在挂断后自动转写。");
+            callRecFolderBtn.setText("开启自动触发");
             callRecFolderBtn.setBackground(ripple(INK, 16, 0));
             callRecFolderBtn.setTextColor(Color.WHITE);
+            if (callAutoNoteBtn != null) callAutoNoteBtn.setVisibility(View.GONE);
         } else {
-            String msg = (progress != null && !progress.isEmpty())
-                    ? progress
-                    : "已关联系统录音目录 · 电话与微信通话挂断后自动转写双端对话（长按按钮可重选目录）";
+            if (callAutoNoteBtn != null) {
+                callAutoNoteBtn.setVisibility(View.VISIBLE);
+                callAutoNoteBtn.setText(autoNote ? "自动纪要：开" : "自动纪要：关");
+            }
+            String defaultHint = autoWatch
+                    ? "通话自动触发运行中（平时不占麦克风，来电/微信通话自动录音并在挂断后转写 · 长按可重配）"
+                    : "通话自动触发已暂停（点击下方开启后，打电话/微信语音会自动触发转写）";
+            String msg = (progress != null && !progress.isEmpty()) ? progress : defaultHint;
             callRecStatusView.setText(msg);
-            callRecFolderBtn.setText(VoiceRecordingService.IMPORTING_CALL.get() ? "转写中…" : "扫描新通话");
-            callRecFolderBtn.setBackground(ripple(CARD, 16, HAIRLINE));
-            callRecFolderBtn.setTextColor(INK_SECONDARY);
+            callRecFolderBtn.setText(VoiceRecordingService.IMPORTING_CALL.get() ? "转写中…"
+                    : (autoWatch ? "自动触发：开" : "自动触发：关"));
+            callRecFolderBtn.setBackground(ripple(autoWatch ? INK : CARD, 16, autoWatch ? 0 : HAIRLINE));
+            callRecFolderBtn.setTextColor(autoWatch ? Color.WHITE : INK_SECONDARY);
         }
+    }
+
+    private void toggleCallAutoOrganize() {
+        boolean next = !saved.getBoolean("call_auto_organize", true);
+        saved.edit().putBoolean("call_auto_organize", next).apply();
+        updateCallRecordingCardUi();
     }
 
     private void handleCallFolderButton() {
@@ -1784,32 +1823,102 @@ public final class MainActivity extends Activity {
             return;
         }
         if (VoiceRecordingService.IMPORTING_CALL.get()) return;
-        VoiceRecordingService.callImportStatus = "正在扫描新通话录音…";
-        updateCallRecordingCardUi();
-        final android.content.Context appCtx = getApplicationContext();
-        new Thread(() -> {
-            int count = VoiceRecordingService.scanAndTranscribeNewCalls(appCtx);
-            if (count == 0 && !VoiceRecordingService.IMPORTING_CALL.get()
-                    && "正在扫描新通话录音…".equals(VoiceRecordingService.callImportStatus)) {
-                VoiceRecordingService.callImportStatus = "暂无新的通话录音（已有历史录音可点右侧「导入音频」）";
+        boolean currentlyOn = CallWatchService.isEnabled(this);
+        if (currentlyOn) {
+            saved.edit().putBoolean(CallWatchService.PREF_CALL_AUTO_WATCH, false).apply();
+            startService(new Intent(this, CallWatchService.class).setAction(CallWatchService.ACTION_STOP));
+            VoiceRecordingService.callImportStatus = "";
+            updateCallRecordingCardUi();
+        } else {
+            saved.edit().putBoolean(CallWatchService.PREF_CALL_AUTO_WATCH, true).apply();
+            requestPhoneStateIfNeeded();
+            CallWatchService.startIfEnabled(this);
+            CallTranscribeJobService.schedulePeriodic(this);
+            VoiceRecordingService.callImportStatus = "";
+            updateCallRecordingCardUi();
+            triggerQuietCallScan();
+        }
+    }
+
+    private void requestPhoneStateIfNeeded() {
+        if (checkSelfPermission(Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.READ_PHONE_STATE}, PHONE_STATE_PERMISSION);
+        }
+    }
+
+    private void openXiaomiPhoneCallRecordSettings() {
+        String[][] candidates = new String[][]{
+                {"com.android.phone", "com.android.phone.settings.CallRecordSetting"},
+                {"com.android.phone", "com.android.phone.MiuiCallFeaturesSetting"},
+                {"com.android.incallui", "com.android.incallui.settings.CallRecordSetting"},
+        };
+        for (String[] pair : candidates) {
+            try {
+                Intent it = new Intent().setClassName(pair[0], pair[1]);
+                startActivity(it);
+                return;
+            } catch (Exception ignored) {
             }
-            main.post(() -> {
-                if (!isDestroyed()) {
-                    selectedAmbientDay = VoiceFiles.todayDateKey();
-                    renderAmbientTranscript(true);
-                }
-            });
-        }, "manual-call-scan").start();
+        }
+        try {
+            startActivity(new Intent(Intent.ACTION_DIAL));
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void openXiaomiAppCallRecordSettings() {
+        String[][] candidates = new String[][]{
+                {"com.android.soundrecorder", "com.android.soundrecorder.SettingActivity"},
+                {"com.android.soundrecorder", "com.android.soundrecorder.SoundRecorderPreferenceActivity"},
+        };
+        for (String[] pair : candidates) {
+            try {
+                Intent it = new Intent().setClassName(pair[0], pair[1]);
+                startActivity(it);
+                return;
+            } catch (Exception ignored) {
+            }
+        }
+        try {
+            Intent launch = getPackageManager().getLaunchIntentForPackage("com.android.soundrecorder");
+            if (launch != null) {
+                startActivity(launch);
+                return;
+            }
+        } catch (Exception ignored) {
+        }
+        if (callRecStatusView != null) callRecStatusView.setText("请手动打开系统「录音机 → 右上角设置 → 应用通话录音」。");
     }
 
     private void promptAuthorizeCallFolder() {
+        LinearLayout box = column();
+        box.setPadding(dp(22), dp(12), dp(22), dp(6));
+
+        TextView step1 = label("① 开启系统自动录音（打任何电话/微信语音都会自动录下双方声音）：", 13, INK);
+        step1.setLineSpacing(dp(3), 1.0f);
+        box.addView(step1);
+
+        LinearLayout jumpRow = new LinearLayout(this);
+        jumpRow.setGravity(Gravity.CENTER_VERTICAL);
+        Button jumpPhone = pillButton("去开电话自动录音", false);
+        jumpPhone.setOnClickListener(v -> openXiaomiPhoneCallRecordSettings());
+        Button jumpWechat = pillButton("去开微信通话录音", false);
+        jumpWechat.setOnClickListener(v -> openXiaomiAppCallRecordSettings());
+        jumpRow.addView(jumpPhone, new LinearLayout.LayoutParams(-2, -2));
+        LinearLayout.LayoutParams jwLp = new LinearLayout.LayoutParams(-2, -2);
+        jwLp.setMarginStart(dp(8));
+        jumpRow.addView(jumpWechat, jwLp);
+        add(box, jumpRow, -2, 8);
+
+        TextView step2 = label("② 点下方「授权录音目录」，在自动打开的 MIUI/sound_recorder 底部点「使用此文件夹 → 允许」。\n\n完成后平时无需开启常驻听写，每次通话都会自动监听并在挂断后离线转写 + 生成纪要。", 12.5f, INK_SECONDARY);
+        step2.setLineSpacing(dp(3.5f), 1.0f);
+        add(box, step2, -2, 14);
+
         new AlertDialog.Builder(this)
-                .setTitle("开启通话双端自动转写")
-                .setMessage("1. 请在小米「电话 → 设置 → 通话录音」开启自动录音；\n"
-                        + "2. 在系统「录音机 → 设置 → 应用通话录音」开启微信/QQ 语音通话录音；\n"
-                        + "3. 点击下一步，在打开的 MIUI/sound_recorder 页面底部直接点「使用此文件夹 → 允许」即可。")
+                .setTitle("通话自动开启录音与转写")
+                .setView(box)
                 .setNegativeButton("取消", null)
-                .setPositiveButton("去授权目录", (d, w) -> launchCallFolderPicker())
+                .setPositiveButton("授权录音目录", (d, w) -> launchCallFolderPicker())
                 .show();
     }
 
@@ -1903,6 +2012,9 @@ public final class MainActivity extends Activity {
         } else if (code == MIC_PERMISSION_AMBIENT) {
             if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) startAmbientVoice();
             else ambientStatus.setText("请在系统设置中允许麦克风权限后开启常驻听写。");
+        } else if (code == PHONE_STATE_PERMISSION) {
+            CallWatchService.startIfEnabled(this);
+            updateCallRecordingCardUi();
         }
     }
 
@@ -2052,9 +2164,13 @@ public final class MainActivity extends Activity {
             } catch (SecurityException ignored) {
             }
             CallRecordingScanner.saveAuthorizedFolder(this, treeUri);
-            VoiceRecordingService.callImportStatus = "已成功关联录音目录，后续新通话挂断后将自动离线转写。";
+            saved.edit().putBoolean(CallWatchService.PREF_CALL_AUTO_WATCH, true).apply();
+            requestPhoneStateIfNeeded();
+            CallWatchService.startIfEnabled(this);
+            CallTranscribeJobService.schedulePeriodic(this);
+            VoiceRecordingService.callImportStatus = "通话自动触发已开启！后续来电与微信语音将自动转写并生成纪要。";
             updateCallRecordingCardUi();
-            handleCallFolderButton();
+            triggerQuietCallScan();
             return;
         }
         if (code == IMPORT_AUDIO_FILE) {
