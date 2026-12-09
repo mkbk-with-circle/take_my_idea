@@ -69,11 +69,20 @@ final class VoiceFiles {
     }
 
     static File appendAmbientLine(Context context, String text) throws IOException {
+        return appendAmbientLineAt(context, System.currentTimeMillis(), text);
+    }
+
+    static File appendAmbientLineAt(Context context, long wallTimeMs, String text) throws IOException {
         synchronized (AMBIENT_LOCK) {
             File dir = ambientRoot(context);
             if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("无法创建持续听写目录");
-            File file = new File(dir, todayDateKey() + ".txt");
-            String line = "[" + nowTimeTag() + "] " + text.trim() + "\n";
+            Date stamp = new Date(wallTimeMs > 0 ? wallTimeMs : System.currentTimeMillis());
+            SimpleDateFormat dayFmt = new SimpleDateFormat("yyyy-MM-dd", Locale.ROOT);
+            dayFmt.setTimeZone(BEIJING);
+            SimpleDateFormat timeFmt = new SimpleDateFormat("HH:mm:ss", Locale.ROOT);
+            timeFmt.setTimeZone(BEIJING);
+            File file = new File(dir, dayFmt.format(stamp) + ".txt");
+            String line = "[" + timeFmt.format(stamp) + "] " + text.trim() + "\n";
             try (FileOutputStream out = new FileOutputStream(file, true)) {
                 out.write(line.getBytes(StandardCharsets.UTF_8));
                 out.flush();

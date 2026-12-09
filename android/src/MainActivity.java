@@ -80,6 +80,8 @@ public final class MainActivity extends Activity {
     private static final int EXPORT_TRANSCRIPT = 42;
     private static final int EXPORT_AMBIENT = 43;
     private static final int MIC_PERMISSION_AMBIENT = 44;
+    private static final int PICK_CALL_REC_DIR = 45;
+    private static final int IMPORT_AUDIO_FILE = 46;
     private static final int MAX_DRAFT = 4000;
     private static final int MAX_NOTE_SEND = 12000;
     private static final int TAB_CAPTURE = 0;
@@ -108,7 +110,8 @@ public final class MainActivity extends Activity {
     private Button ambientSubLiveBtn, ambientSubNotesBtn;
     private LinearLayout ambientLivePane, ambientNotesPane;
     private Button ambientToggleBtn, ambientDayBtn, ambientExportBtn, ambientSendBtn;
-    private TextView ambientStatus, ambientFileMeta, ambientLivePartialView, ambientTranscriptView;
+    private Button callRecFolderBtn, callRecImportFileBtn;
+    private TextView ambientStatus, callRecStatusView, ambientFileMeta, ambientLivePartialView, ambientTranscriptView;
     private TextView notesMetaView;
     private Button notesRefreshBtn;
     private LinearLayout pendingNotesSection, pendingNotesContainer, notesCardsContainer;
@@ -445,6 +448,33 @@ public final class MainActivity extends Activity {
         sendAmbParams.setMarginStart(dp(8));
         actions.addView(ambientSendBtn, sendAmbParams);
         add(controlCard, actions, -2, 14);
+
+        // Dual-party call recording integration card (Xiaomi HyperOS call_rec + app_rec + manual import)
+        LinearLayout callCard = column();
+        callCard.setBackground(surface(STONE, 18, HAIRLINE));
+        callCard.setPadding(dp(16), dp(13), dp(16), dp(13));
+        add(ambientLivePane, callCard, -2, 12);
+
+        TextView callTitle = label("通话双端转写（电话 / 微信语音）", 13, INK);
+        callTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        callCard.addView(callTitle);
+
+        callRecStatusView = label("", 12, INK_SECONDARY);
+        callRecStatusView.setLineSpacing(dp(3), 1.0f);
+        add(callCard, callRecStatusView, -2, 4);
+
+        LinearLayout callActions = new LinearLayout(this);
+        callActions.setGravity(Gravity.CENTER_VERTICAL);
+        callRecFolderBtn = pillButton("授权录音目录", true);
+        callRecFolderBtn.setOnClickListener(v -> handleCallFolderButton());
+        callRecFolderBtn.setOnLongClickListener(v -> { promptAuthorizeCallFolder(); return true; });
+        callRecImportFileBtn = pillButton("导入音频", false);
+        callRecImportFileBtn.setOnClickListener(v -> pickAudioFileToTranscribe());
+        callActions.addView(callRecFolderBtn, new LinearLayout.LayoutParams(-2, -2));
+        LinearLayout.LayoutParams impLp = new LinearLayout.LayoutParams(-2, -2);
+        impLp.setMarginStart(dp(8));
+        callActions.addView(callRecImportFileBtn, impLp);
+        add(callCard, callActions, -2, 10);
 
         // Live transcript stream card
         LinearLayout logCard = column();
@@ -1359,6 +1389,7 @@ public final class MainActivity extends Activity {
             }
         }
 
+        updateCallRecordingCardUi();
         File file = VoiceFiles.ambientFile(this, selectedAmbientDay);
         long len = file.isFile() ? file.length() : 0;
         if (!force && len == lastRenderedAmbientLength && VoiceRecordingService.ambientVersion == lastRenderedAmbientVersion) {
@@ -1398,6 +1429,7 @@ public final class MainActivity extends Activity {
 
     private void confirmOrganizeAmbientNote() {
         if (sendingNote) return;
+        updateCallRecordingCardUi();
         File file = VoiceFiles.ambientFile(this, selectedAmbientDay);
         if (!file.isFile() || file.length() <= 0) {
             ambientStatus.setText("当天还没有可整理的听写文字。");
@@ -1709,6 +1741,7 @@ public final class MainActivity extends Activity {
     }
 
     private void exportAmbientDay() {
+        updateCallRecordingCardUi();
         File file = VoiceFiles.ambientFile(this, selectedAmbientDay);
         if (!file.isFile() || file.length() <= 0) {
             ambientStatus.setText("当天没有可导出的听写文件。");
@@ -1723,6 +1756,134 @@ public final class MainActivity extends Activity {
         } catch (android.content.ActivityNotFoundException error) {
             ambientStatus.setText("这台设备暂时无法打开文件保存界面。");
         }
+    }
+
+    private void updateCallRecordingCardUi() {
+        if (callRecStatusView == null || callRecFolderBtn == null) return;
+        boolean authorized = CallRecordingScanner.hasAuthorizedFolder(this);
+        String progress = VoiceRecordingService.callImportStatus;
+        if (!authorized) {
+            callRecStatusView.setText("开启小米「电话自动录音」与「录音机→应用通话录音」并授权目录后，通话挂断将自动离线转写双方对话。");
+            callRecFolderBtn.setText("授权录音目录");
+            callRecFolderBtn.setBackground(ripple(INK, 16, 0));
+            callRecFolderBtn.setTextColor(Color.WHITE);
+        } else {
+            String msg = (progress != null && !progress.isEmpty())
+                    ? progress
+                    : "已关联系统录音目录 · 电话与微信通话挂断后自动转写双端对话（长按按钮可重选目录）";
+            callRecStatusView.setText(msg);
+            callRecFolderBtn.setText(VoiceRecordingService.IMPORTING_CALL.get() ? "转写中…" : "扫描新通话");
+            callRecFolderBtn.setBackground(ripple(CARD, 16, HAIRLINE));
+            callRecFolderBtn.setTextColor(INK_SECONDARY);
+        }
+    }
+
+    private void handleCallFolderButton() {
+        if (!CallRecordingScanner.hasAuthorizedFolder(this)) {
+            promptAuthorizeCallFolder();
+            return;
+        }
+        if (VoiceRecordingService.IMPORTING_CALL.get()) return;
+        VoiceRecordingService.callImportStatus = "正在扫描新通话录音…";
+        updateCallRecordingCardUi();
+        final android.content.Context appCtx = getApplicationContext();
+        new Thread(() -> {
+            int count = VoiceRecordingService.scanAndTranscribeNewCalls(appCtx);
+            if (count == 0 && !VoiceRecordingService.IMPORTING_CALL.get()
+                    && "正在扫描新通话录音…".equals(VoiceRecordingService.callImportStatus)) {
+                VoiceRecordingService.callImportStatus = "暂无新的通话录音（已有历史录音可点右侧「导入音频」）";
+            }
+            main.post(() -> {
+                if (!isDestroyed()) {
+                    selectedAmbientDay = VoiceFiles.todayDateKey();
+                    renderAmbientTranscript(true);
+                }
+            });
+        }, "manual-call-scan").start();
+    }
+
+    private void promptAuthorizeCallFolder() {
+        new AlertDialog.Builder(this)
+                .setTitle("开启通话双端自动转写")
+                .setMessage("1. 请在小米「电话 → 设置 → 通话录音」开启自动录音；\n"
+                        + "2. 在系统「录音机 → 设置 → 应用通话录音」开启微信/QQ 语音通话录音；\n"
+                        + "3. 点击下一步，在打开的 MIUI/sound_recorder 页面底部直接点「使用此文件夹 → 允许」即可。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("去授权目录", (d, w) -> launchCallFolderPicker())
+                .show();
+    }
+
+    private void launchCallFolderPicker() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        try {
+            Uri initial = Uri.parse("content://com.android.externalstorage.documents/document/primary%3AMIUI%2Fsound_recorder");
+            intent.putExtra(android.provider.DocumentsContract.EXTRA_INITIAL_URI, initial);
+        } catch (Exception ignored) {
+        }
+        try {
+            startActivityForResult(intent, PICK_CALL_REC_DIR);
+        } catch (android.content.ActivityNotFoundException e) {
+            if (callRecStatusView != null) callRecStatusView.setText("无法打开系统文件夹选择器。");
+        }
+    }
+
+    private void pickAudioFileToTranscribe() {
+        if (VoiceRecordingService.IMPORTING_CALL.get()) return;
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("audio/*");
+        try {
+            Uri initial = Uri.parse("content://com.android.externalstorage.documents/document/primary%3AMIUI%2Fsound_recorder");
+            intent.putExtra(android.provider.DocumentsContract.EXTRA_INITIAL_URI, initial);
+        } catch (Exception ignored) {
+        }
+        try {
+            startActivityForResult(intent, IMPORT_AUDIO_FILE);
+        } catch (android.content.ActivityNotFoundException e) {
+            if (callRecStatusView != null) callRecStatusView.setText("无法打开音频文件选择器。");
+        }
+    }
+
+    private void transcribePickedAudioUri(final Uri uri) {
+        if (!VoiceRecordingService.IMPORTING_CALL.compareAndSet(false, true)) return;
+        VoiceRecordingService.callImportStatus = "正在准备离线转写所选音频…";
+        updateCallRecordingCardUi();
+        final android.content.Context appCtx = getApplicationContext();
+        new Thread(() -> {
+            String displayName = "导入音频";
+            long lastMod = System.currentTimeMillis();
+            try (android.database.Cursor c = getContentResolver().query(uri, null, null, null, null)) {
+                if (c != null && c.moveToFirst()) {
+                    int nameIdx = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME);
+                    if (nameIdx >= 0 && !c.isNull(nameIdx)) displayName = c.getString(nameIdx);
+                    int modIdx = c.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_LAST_MODIFIED);
+                    if (modIdx >= 0 && !c.isNull(modIdx)) lastMod = c.getLong(modIdx);
+                }
+            } catch (Exception ignored) {
+            }
+            final String labelName = "音频转写 · " + displayName;
+            try {
+                int segs = AudioFileTranscriber.transcribeToAmbient(
+                        appCtx, uri, labelName, lastMod,
+                        (pct, count) -> {
+                            VoiceRecordingService.callImportStatus = "正在离线转写音频（" + pct + "% · " + count + "段）…";
+                            VoiceRecordingService.ambientVersion++;
+                        });
+                VoiceRecordingService.callImportStatus = "已完成音频离线转写（共 " + segs + " 段）";
+                VoiceRecordingService.ambientVersion++;
+            } catch (Exception e) {
+                VoiceRecordingService.callImportStatus = "音频转写失败：" + (e.getMessage() == null ? "格式不支持" : e.getMessage());
+                VoiceRecordingService.ambientVersion++;
+            } finally {
+                VoiceRecordingService.IMPORTING_CALL.set(false);
+                main.post(() -> {
+                    if (!isDestroyed()) {
+                        renderAmbientTranscript(true);
+                    }
+                });
+            }
+        }, "manual-audio-transcribe").start();
     }
 
     private void hideKeyboard() {
@@ -1796,6 +1957,7 @@ public final class MainActivity extends Activity {
                 ambientStatus.setText("当前未开启 · 开启后不关闭将一直监听人声并记录文字");
             }
             if (activeTab == TAB_AMBIENT && ambientSubTab == AMBIENT_SUB_LIVE) {
+                updateCallRecordingCardUi();
                 renderAmbientTranscript(false);
             }
         }
@@ -1883,6 +2045,22 @@ public final class MainActivity extends Activity {
     protected void onActivityResult(int code, int result, Intent data) {
         super.onActivityResult(code, result, data);
         if (result != RESULT_OK || data == null || data.getData() == null) return;
+        if (code == PICK_CALL_REC_DIR) {
+            Uri treeUri = data.getData();
+            try {
+                getContentResolver().takePersistableUriPermission(treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            } catch (SecurityException ignored) {
+            }
+            CallRecordingScanner.saveAuthorizedFolder(this, treeUri);
+            VoiceRecordingService.callImportStatus = "已成功关联录音目录，后续新通话挂断后将自动离线转写。";
+            updateCallRecordingCardUi();
+            handleCallFolderButton();
+            return;
+        }
+        if (code == IMPORT_AUDIO_FILE) {
+            transcribePickedAudioUri(data.getData());
+            return;
+        }
         File sourceFile;
         boolean isAmbient = (code == EXPORT_AMBIENT);
         if (code == EXPORT_TRANSCRIPT) {
