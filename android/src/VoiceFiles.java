@@ -64,6 +64,18 @@ final class VoiceFiles {
         return fmt.format(new Date());
     }
 
+    static String nowHmTag() {
+        SimpleDateFormat fmt = new SimpleDateFormat("HH:mm", Locale.ROOT);
+        fmt.setTimeZone(BEIJING);
+        return fmt.format(new Date());
+    }
+
+    static String dayKeyFor(long wallTimeMs) {
+        SimpleDateFormat fmt = new SimpleDateFormat("yyyy-MM-dd", Locale.ROOT);
+        fmt.setTimeZone(BEIJING);
+        return fmt.format(new Date(wallTimeMs > 0 ? wallTimeMs : System.currentTimeMillis()));
+    }
+
     static File ambientFile(Context context, String dayKey) {
         return new File(ambientRoot(context), dayKey + ".txt");
     }
@@ -118,6 +130,25 @@ final class VoiceFiles {
             if (offset < buf.length) offset++;
         }
         return new String(buf, offset, buf.length - offset, StandardCharsets.UTF_8);
+    }
+
+    static String readAllUtf8(File file, int maxBytes) throws IOException {
+        if (file == null || !file.isFile()) return "";
+        long len = file.length();
+        if (len <= 0) return "";
+        if (len <= maxBytes) {
+            byte[] buf = new byte[(int) len];
+            try (FileInputStream in = new FileInputStream(file)) {
+                int read = 0;
+                while (read < buf.length) {
+                    int n = in.read(buf, read, buf.length - read);
+                    if (n < 0) break;
+                    read += n;
+                }
+                return new String(buf, 0, read, StandardCharsets.UTF_8);
+            }
+        }
+        return readTailUtf8(file, maxBytes);
     }
 
     static String readFromByteOffset(File file, long startOffset, int maxChars) throws IOException {

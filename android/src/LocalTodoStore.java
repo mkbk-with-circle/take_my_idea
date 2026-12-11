@@ -14,7 +14,48 @@ import java.util.List;
 
 final class LocalTodoStore extends SQLiteOpenHelper {
     private static final String DB_NAME = "thought_todo_local.db";
-    private static final int DB_VERSION = 2;
+    private static final int DB_VERSION = 3;
+    private static volatile LocalTodoStore instance;
+
+    static LocalTodoStore getInstance(Context context) {
+        LocalTodoStore local = instance;
+        if (local == null) {
+            synchronized (LocalTodoStore.class) {
+                local = instance;
+                if (local == null) {
+                    local = new LocalTodoStore(context.getApplicationContext());
+                    instance = local;
+                }
+            }
+        }
+        return local;
+    }
+
+    static final class AmbientSession {
+        final long id;
+        final String dayKey;
+        final String title;
+        final String source;
+        final long startedAt;
+        final long updatedAt;
+        final String content;
+        final boolean organized;
+        final long organizedAt;
+
+        AmbientSession(long id, String dayKey, String title, String source,
+                       long startedAt, long updatedAt, String content,
+                       boolean organized, long organizedAt) {
+            this.id = id;
+            this.dayKey = dayKey;
+            this.title = title;
+            this.source = source;
+            this.startedAt = startedAt;
+            this.updatedAt = updatedAt;
+            this.content = content;
+            this.organized = organized;
+            this.organizedAt = organizedAt;
+        }
+    }
 
     static final class TranscriptNote {
         final long id;
@@ -117,6 +158,23 @@ final class LocalTodoStore extends SQLiteOpenHelper {
                 + "error TEXT NOT NULL"
                 + ")");
         createNotesTables(db);
+        createAmbientSessionsTable(db);
+    }
+
+    private static void createAmbientSessionsTable(SQLiteDatabase db) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS ambient_sessions ("
+                + "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                + "day_key TEXT NOT NULL,"
+                + "title TEXT NOT NULL,"
+                + "source TEXT NOT NULL,"
+                + "started_at INTEGER NOT NULL,"
+                + "updated_at INTEGER NOT NULL,"
+                + "content TEXT NOT NULL,"
+                + "organized INTEGER NOT NULL DEFAULT 0,"
+                + "organized_at INTEGER NOT NULL DEFAULT 0"
+                + ")");
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_ambient_sessions_day "
+                + "ON ambient_sessions(day_key, organized ASC, updated_at DESC, id DESC)");
     }
 
     private static void createNotesTables(SQLiteDatabase db) {
@@ -142,6 +200,9 @@ final class LocalTodoStore extends SQLiteOpenHelper {
     public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
         if (oldVersion < 2) {
             createNotesTables(db);
+        }
+        if (oldVersion < 3) {
+            createAmbientSessionsTable(db);
         }
     }
 
@@ -407,6 +468,143 @@ final class LocalTodoStore extends SQLiteOpenHelper {
             }
         }
         return result;
+    }
+
+    synchronized long createAmbientSession(String dayKey, String title, String source,
+                                           long startedAtMs, String initialContent, boolean organized) {
+        SQLiteDatabase db = getWritableDatabase();
+        long now = startedAtMs > 0 ? startedAtMs : System.currentTimeMillis();
+        ContentValues v = new ContentValues();
+        v.put("day_key", dayKey);
+        v.put("title", title == null ? "常驻听写" : title);
+        v.put("source", source == null ? "ambient" : source);
+        v.put("started_at", now);
+        v.put("updated_at", System.currentTimeMillis());
+        v.put("content", initialContent == null ? "" : initialContent.trim());
+        v.put("organized", organized ? 1 : 0);
+        v.put("organized_at", organized ? System.currentTimeMillis() : 0L);
+        return db.insert("ambient_sessions", null, v);
+    }
+
+    synchronized boolean appendLineToAmbientSession(long sessionId, String line, long nowMs) {
+        if (sessionId <= 0 || line == null || line.trim().isEmpty()) return false;
+        SQLiteDatabase db = getWritableDatabase();
+        String existing = null;
+        int organized = 1;
+        try (Cursor c = db.query(
+                "ambient_sessions",
+                new String[]{"content", "organized"},
+                "id=?", new String[]{String.valueOf(sessionId)}, null, null, null
+        )) {
+            if (c.moveToFirst()) {
+                existing = c.getString(0);
+                organized = c.getInt(1);
+            }
+        }
+        if (existing == null || organized != 0) return false;
+        String cleanLine = line.trim();
+        String updated = existing.isEmpty() ? cleanLine : (existing + "\n" + cleanLine);
+        ContentValues v = new ContentValues();
+        v.put("content", updated);
+        v.put("updated_at", nowMs > 0 ? nowMs : System.currentTimeMillis());
+        return db.update("ambient_sessions", v, "id=? AND organized=0",
+                new String[]{String.valueOf(sessionId)}) > 0;
+    }
+
+    synchronized boolean updateAmbientSessionContent(long sessionId, String newContent) {
+        if (sessionId <= 0) return false;
+        SQLiteDatabase db = getWritableDatabase();
+        ContentValues v = new ContentValues();
+        v.put("content", newContent == null ? "" : newContent.trim());
+        v.put("updated_at", System.currentTimeMillis());
+        return db.update("ambient_sessions", v, "id=? AND organized=0",
+                new String[]{String.valueOf(sessionId)}) > 0;
+    }
+
+    synchronized void markAmbientSessionOrganized(long sessionId) {
+        if (sessionId <= 0) return;
+        SQLiteDatabase db = getWritableDatabase();
+        ContentValues v = new ContentValues();
+        v.put("organized", 1);
+        v.put("organized_at", System.currentTimeMillis());
+        db.update("ambient_sessions", v, "id=?", new String[]{String.valueOf(sessionId)});
+    }
+
+    synchronized boolean deleteAmbientSession(long sessionId) {
+        if (sessionId <= 0) return false;
+        SQLiteDatabase db = getWritableDatabase();
+        return db.delete("ambient_sessions", "id=? AND organized=0",
+                new String[]{String.valueOf(sessionId)}) > 0;
+    }
+
+    synchronized AmbientSession getAmbientSession(long sessionId) {
+        if (sessionId <= 0) return null;
+        SQLiteDatabase db = getReadableDatabase();
+        try (Cursor c = db.query(
+                "ambient_sessions",
+                new String[]{"id", "day_key", "title", "source", "started_at", "updated_at", "content", "organized", "organized_at"},
+                "id=?", new String[]{String.valueOf(sessionId)}, null, null, null
+        )) {
+            if (c.moveToFirst()) return readSessionRow(c);
+        }
+        return null;
+    }
+
+    synchronized List<AmbientSession> listAmbientSessions(String dayKey) {
+        List<AmbientSession> result = new ArrayList<>();
+        SQLiteDatabase db = getReadableDatabase();
+        try (Cursor c = db.query(
+                "ambient_sessions",
+                new String[]{"id", "day_key", "title", "source", "started_at", "updated_at", "content", "organized", "organized_at"},
+                "day_key=?", new String[]{dayKey}, null, null,
+                "organized ASC, updated_at DESC, id DESC"
+        )) {
+            while (c.moveToNext()) {
+                result.add(readSessionRow(c));
+            }
+        }
+        return result;
+    }
+
+    synchronized List<String> listAmbientDays() {
+        List<String> days = new ArrayList<>();
+        SQLiteDatabase db = getReadableDatabase();
+        try (Cursor c = db.rawQuery(
+                "SELECT DISTINCT day_key FROM ambient_sessions ORDER BY day_key DESC", null
+        )) {
+            while (c.moveToNext()) {
+                String d = c.getString(0);
+                if (d != null && !d.isEmpty()) days.add(d);
+            }
+        }
+        return days;
+    }
+
+    synchronized void importLegacyDayIfNeeded(Context context, String dayKey) {
+        if (dayKey == null || dayKey.isEmpty()) return;
+        SQLiteDatabase db = getWritableDatabase();
+        String flagKey = "legacy_imported_" + dayKey;
+        if (getLongMeta(db, flagKey, 0L) != 0L) return;
+        java.io.File legacyFile = VoiceFiles.ambientFile(context, dayKey);
+        if (legacyFile != null && legacyFile.isFile() && legacyFile.length() > 0) {
+            try {
+                String text = VoiceFiles.readAllUtf8(legacyFile, 256 * 1024).trim();
+                if (!text.isEmpty()) {
+                    createAmbientSession(dayKey, "历史听写记录", "legacy",
+                            legacyFile.lastModified(), text, false);
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        setMeta(db, flagKey, "1");
+    }
+
+    private static AmbientSession readSessionRow(Cursor c) {
+        return new AmbientSession(
+                c.getLong(0), c.getString(1), c.getString(2), c.getString(3),
+                c.getLong(4), c.getLong(5), c.getString(6),
+                c.getInt(7) != 0, c.getLong(8)
+        );
     }
 
     private static ContentValues toItemValues(JSONObject row) throws Exception {

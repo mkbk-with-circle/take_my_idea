@@ -50,6 +50,7 @@ public final class VoiceRecordingService extends Service {
     static final String STOP = "net.thoughttodo.app.STOP_VOICE";
     static final String START_AMBIENT = "net.thoughttodo.app.START_AMBIENT";
     static final String ATTACH_PROJECTION = "net.thoughttodo.app.ATTACH_PROJECTION";
+    static final String NEW_SEGMENT = "net.thoughttodo.app.NEW_SEGMENT";
     static final String EXTRA_PROJECTION_CODE = "projection_result_code";
     static final String EXTRA_PROJECTION_DATA = "projection_result_data";
     static final String PREF_CAPTURE_INTERNAL = "capture_internal_audio_v2";
@@ -67,6 +68,8 @@ public final class VoiceRecordingService extends Service {
     static volatile long startedAt;
     static volatile int writtenSegments;
     static volatile long ambientVersion;
+    static volatile long activeAmbientSessionId = -1L;
+    static volatile String activeAmbientSessionDay = "";
     static volatile String ambientStatusText = "";
     static volatile String activeRouteLabel = "";
     static volatile String callImportStatus = "";
@@ -131,6 +134,10 @@ public final class VoiceRecordingService extends Service {
                         } catch (Exception ignored) {
                         }
                     }
+                    String sessionContent = res.transcriptText.isEmpty()
+                            ? "（该段通话录音未识别出有效人声）" : res.transcriptText;
+                    LocalTodoStore.getInstance(appContext).createAmbientSession(
+                            res.dayKey, entry.sourceLabel, "call", entry.lastModified, sessionContent, organized);
                     callImportStatus = "已自动转写" + entry.sourceLabel + "（" + res.segmentsCount + "段）"
                             + (organized ? " · 已自动生成纪要" : "");
                     ambientVersion++;
@@ -174,6 +181,12 @@ public final class VoiceRecordingService extends Service {
                 && projCode == Activity.RESULT_OK && projData != null;
 
         if (captureThread != null) {
+            if (intent != null && NEW_SEGMENT.equals(intent.getAction())) {
+                activeAmbientSessionId = -1L;
+                activeAmbientSessionDay = "";
+                ambientVersion++;
+                return ambientMode ? START_STICKY : START_NOT_STICKY;
+            }
             if (hasProjectionGrant && intent != null && ATTACH_PROJECTION.equals(intent.getAction())) {
                 try {
                     if (Build.VERSION.SDK_INT >= 30) {
@@ -201,6 +214,8 @@ public final class VoiceRecordingService extends Service {
         inVoiceCall = false;
         internalAudioActive = false;
         activeRouteLabel = "";
+        activeAmbientSessionId = -1L;
+        activeAmbientSessionDay = "";
         startedAt = 0;
         writtenSegments = 0;
         livePartialText = "";
@@ -484,7 +499,20 @@ public final class VoiceRecordingService extends Service {
                         String text = LocalSpeech.decode(recognizer, samples);
                         livePartialText = "";
                         if (!text.isEmpty()) {
-                            VoiceFiles.appendAmbientLine(this, text);
+                            long nowMs = System.currentTimeMillis();
+                            String today = VoiceFiles.todayDateKey();
+                            String line = "[" + VoiceFiles.nowTimeTag() + "] " + text.trim();
+                            VoiceFiles.appendAmbientLineAt(this, nowMs, text);
+                            LocalTodoStore store = LocalTodoStore.getInstance(this);
+                            store.importLegacyDayIfNeeded(this, today);
+                            boolean appended = activeAmbientSessionId > 0
+                                    && today.equals(activeAmbientSessionDay)
+                                    && store.appendLineToAmbientSession(activeAmbientSessionId, line, nowMs);
+                            if (!appended) {
+                                activeAmbientSessionId = store.createAmbientSession(
+                                        today, "常驻听写 · " + VoiceFiles.nowHmTag(), "ambient", nowMs, line, false);
+                                activeAmbientSessionDay = today;
+                            }
                             writtenSegments++;
                             updateNotification(true, writtenSegments, inVoiceCall);
                         }

@@ -116,16 +116,20 @@ public final class MainActivity extends Activity {
     // Ambient real-time transcription & separate organized notes tab views
     private Button ambientSubLiveBtn, ambientSubNotesBtn;
     private LinearLayout ambientLivePane, ambientNotesPane;
-    private Button ambientToggleBtn, ambientInternalBtn, ambientBtMicBtn, ambientDayBtn, ambientExportBtn, ambientSendBtn;
+    private Button ambientToggleBtn, ambientInternalBtn, ambientBtMicBtn, ambientDayBtn, ambientExportBtn, ambientNewSegBtn;
     private Button callRecFolderBtn, callAutoNoteBtn, callRecImportFileBtn;
-    private TextView ambientStatus, callRecStatusView, ambientFileMeta, ambientLivePartialView, ambientTranscriptView;
+    private TextView ambientStatus, callRecStatusView, ambientFileMeta, ambientLivePartialView;
+    private LinearLayout ambientSessionsContainer;
     private TextView notesMetaView;
     private Button notesRefreshBtn;
     private LinearLayout pendingNotesSection, pendingNotesContainer, notesCardsContainer;
     private int ambientSubTab = AMBIENT_SUB_LIVE;
     private String selectedAmbientDay = "";
     private long lastRenderedAmbientVersion = -1;
-    private long lastRenderedAmbientLength = -1;
+    private long lastRenderedSessionsDigest = -1;
+    private final java.util.Set<Long> expandedSessionIds = new java.util.HashSet<>();
+    private final java.util.Map<Long, String> unsavedSessionDrafts = new java.util.HashMap<>();
+    private long activeEditingSessionId = -1L;
     private boolean syncingNotes, sendingNote, pendingAmbientStartAfterBt, pendingLiveAttachProjection;
 
     // Capture tab views
@@ -159,7 +163,7 @@ public final class MainActivity extends Activity {
         super.onCreate(state);
         saved = getSharedPreferences("thought_todo", MODE_PRIVATE);
         ensureEndpoint();
-        localStore = new LocalTodoStore(this);
+        localStore = LocalTodoStore.getInstance(this);
         getWindow().setStatusBarColor(CANVAS);
         getWindow().setNavigationBarColor(CANVAS);
         getWindow().getDecorView().setSystemUiVisibility(
@@ -455,8 +459,8 @@ public final class MainActivity extends Activity {
         ambientDayBtn.setOnClickListener(v -> pickAmbientDay());
         ambientExportBtn = pillButton("导出 TXT", false);
         ambientExportBtn.setOnClickListener(v -> exportAmbientDay());
-        ambientSendBtn = pillButton("整理纪要", true);
-        ambientSendBtn.setOnClickListener(v -> confirmOrganizeAmbientNote());
+        ambientNewSegBtn = pillButton("+ 新分段", false);
+        ambientNewSegBtn.setOnClickListener(v -> startNewAmbientSegment());
 
         actions.addView(ambientDayBtn, new LinearLayout.LayoutParams(-2, -2));
         LinearLayout.LayoutParams expParams = new LinearLayout.LayoutParams(-2, -2);
@@ -464,9 +468,9 @@ public final class MainActivity extends Activity {
         actions.addView(ambientExportBtn, expParams);
         View spacer = new View(this);
         actions.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1));
-        LinearLayout.LayoutParams sendAmbParams = new LinearLayout.LayoutParams(-2, -2);
-        sendAmbParams.setMarginStart(dp(8));
-        actions.addView(ambientSendBtn, sendAmbParams);
+        LinearLayout.LayoutParams newSegParams = new LinearLayout.LayoutParams(-2, -2);
+        newSegParams.setMarginStart(dp(8));
+        actions.addView(ambientNewSegBtn, newSegParams);
         add(controlCard, actions, -2, 14);
 
         // Dual-party call recording integration card (auto-triggered on incoming/outgoing phone & WeChat calls)
@@ -504,15 +508,15 @@ public final class MainActivity extends Activity {
         callActions.addView(callRecImportFileBtn, impLp);
         add(callCard, callActions, -2, 10);
 
-        // Live transcript stream card
+        // Live transcript stream card (per-session collapsible cards)
         LinearLayout logCard = column();
         logCard.setBackground(surface(CARD, 22, HAIRLINE));
-        logCard.setPadding(dp(18), dp(16), dp(18), dp(18));
+        logCard.setPadding(dp(16), dp(16), dp(16), dp(16));
         add(ambientLivePane, logCard, -2, 14);
 
         LinearLayout logHead = new LinearLayout(this);
         logHead.setGravity(Gravity.CENTER_VERTICAL);
-        TextView logTitle = label("实时文字记录", 13, INK_SECONDARY);
+        TextView logTitle = label("分段文字记录", 13, INK_SECONDARY);
         logTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         logHead.addView(logTitle, new LinearLayout.LayoutParams(0, -2, 1));
         ambientFileMeta = label("", 11.5f, INK_MUTED);
@@ -527,10 +531,8 @@ public final class MainActivity extends Activity {
         ambientLivePartialView.setVisibility(View.GONE);
         add(logCard, ambientLivePartialView, -2, 10);
 
-        ambientTranscriptView = label("暂无听写记录。\n开启常驻听写后，说话时会实时显示文字并带时间戳保存。", 14.5f, INK);
-        ambientTranscriptView.setLineSpacing(dp(5), 1.0f);
-        ambientTranscriptView.setTextIsSelectable(true);
-        add(logCard, ambientTranscriptView, -2, 10);
+        ambientSessionsContainer = column();
+        add(logCard, ambientSessionsContainer, -2, 10);
 
         // --- Sub-pane 2: Separate Organized Transcript Notes (NOT Todo List) ---
         ambientNotesPane = column();
@@ -1491,15 +1493,30 @@ public final class MainActivity extends Activity {
         refreshVoice();
     }
 
+    private void startNewAmbientSegment() {
+        VoiceRecordingService.activeAmbientSessionId = -1L;
+        VoiceRecordingService.activeAmbientSessionDay = "";
+        if (VoiceRecordingService.active && VoiceRecordingService.ambientMode) {
+            startService(new Intent(this, VoiceRecordingService.class).setAction(VoiceRecordingService.NEW_SEGMENT));
+            Toast.makeText(this, "已切分新段落，接下来的说话将记入新一段", Toast.LENGTH_SHORT).show();
+        } else {
+            Toast.makeText(this, "下次开启常驻听写将自动记入新一段", Toast.LENGTH_SHORT).show();
+        }
+        renderAmbientTranscript(true);
+    }
+
     private void pickAmbientDay() {
-        List<File> files = VoiceFiles.listAmbientFiles(this);
         String today = VoiceFiles.todayDateKey();
         java.util.ArrayList<String> days = new java.util.ArrayList<>();
         days.add(today);
-        for (File f : files) {
+        for (String d : localStore.listAmbientDays()) {
+            if (!days.contains(d)) days.add(d);
+        }
+        for (File f : VoiceFiles.listAmbientFiles(this)) {
             String key = f.getName().replace(".txt", "");
             if (!days.contains(key)) days.add(key);
         }
+        java.util.Collections.sort(days, java.util.Collections.reverseOrder());
         String[] labels = new String[days.size()];
         for (int i = 0; i < days.size(); i++) {
             labels[i] = days.get(i).equals(today) ? days.get(i) + "（今日）" : days.get(i);
@@ -1508,6 +1525,8 @@ public final class MainActivity extends Activity {
                 .setTitle("选择听写日期")
                 .setItems(labels, (d, which) -> {
                     selectedAmbientDay = days.get(which);
+                    expandedSessionIds.clear();
+                    activeEditingSessionId = -1L;
                     renderAmbientTranscript(true);
                 })
                 .setNegativeButton("取消", null)
@@ -1515,7 +1534,7 @@ public final class MainActivity extends Activity {
     }
 
     private void renderAmbientTranscript(boolean force) {
-        if (ambientTranscriptView == null) return;
+        if (ambientSessionsContainer == null) return;
         if (selectedAmbientDay == null || selectedAmbientDay.isEmpty()) {
             selectedAmbientDay = VoiceFiles.todayDateKey();
         }
@@ -1535,28 +1554,444 @@ public final class MainActivity extends Activity {
         }
 
         updateCallRecordingCardUi();
-        File file = VoiceFiles.ambientFile(this, selectedAmbientDay);
-        long len = file.isFile() ? file.length() : 0;
-        if (!force && len == lastRenderedAmbientLength && VoiceRecordingService.ambientVersion == lastRenderedAmbientVersion) {
+        localStore.importLegacyDayIfNeeded(this, selectedAmbientDay);
+        List<LocalTodoStore.AmbientSession> sessions = localStore.listAmbientSessions(selectedAmbientDay);
+
+        // Do not tear down the EditText while the user is actively typing inside a session card
+        if (!force && activeEditingSessionId > 0) {
             return;
         }
-        lastRenderedAmbientLength = len;
+
+        long digest = 17L;
+        for (LocalTodoStore.AmbientSession s : sessions) {
+            digest = digest * 31L + s.id;
+            digest = digest * 31L + s.updatedAt;
+            digest = digest * 31L + (s.organized ? 1L : 0L);
+            digest = digest * 31L + s.content.length();
+            digest = digest * 31L + (expandedSessionIds.contains(s.id) ? 7L : 3L);
+        }
+        digest = digest * 31L + VoiceRecordingService.activeAmbientSessionId;
+        if (!force && digest == lastRenderedSessionsDigest
+                && VoiceRecordingService.ambientVersion == lastRenderedAmbientVersion) {
+            return;
+        }
+        lastRenderedSessionsDigest = digest;
         lastRenderedAmbientVersion = VoiceRecordingService.ambientVersion;
-        if (len <= 0) {
-            ambientFileMeta.setText("0 字");
-            ambientTranscriptView.setText("暂无听写记录。\n开启常驻听写后，说话时会实时显示文字并带时间戳保存。");
-            ambientTranscriptView.setTextColor(INK_MUTED);
+
+        ambientSessionsContainer.removeAllViews();
+        if (sessions.isEmpty()) {
+            ambientFileMeta.setText("0 段");
+            TextView empty = label("暂无分段听写记录。\n开启常驻听写后，说话时会实时显示文字并按段折叠保存。", 14, INK_MUTED);
+            empty.setLineSpacing(dp(5), 1.0f);
+            empty.setPadding(dp(2), dp(6), dp(2), dp(6));
+            ambientSessionsContainer.addView(empty);
             return;
         }
-        try {
-            String tail = VoiceFiles.readTailUtf8(file, 24 * 1024).trim();
-            long kb = Math.max(1, (len + 1023) / 1024);
-            ambientFileMeta.setText((len > 24 * 1024 ? "仅展示最新片段 · " : "") + kb + " KB");
-            ambientTranscriptView.setText(tail.isEmpty() ? "暂无文字内容。" : tail);
-            ambientTranscriptView.setTextColor(INK);
-        } catch (IOException e) {
-            ambientFileMeta.setText("读取失败");
+
+        int unorganizedCount = 0;
+        int organizedCount = 0;
+        for (LocalTodoStore.AmbientSession s : sessions) {
+            if (s.organized) organizedCount++;
+            else unorganizedCount++;
         }
+        ambientFileMeta.setText("待整理 " + unorganizedCount + " · 已整理 " + organizedCount);
+
+        boolean showedOrganizedHeader = false;
+        for (int i = 0; i < sessions.size(); i++) {
+            LocalTodoStore.AmbientSession s = sessions.get(i);
+            if (s.organized && !showedOrganizedHeader) {
+                showedOrganizedHeader = true;
+                TextView divider = label("已整理记录（已锁定只读）", 11.5f, INK_MUTED);
+                divider.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+                add(ambientSessionsContainer, divider, -2, i == 0 ? 2 : 14);
+            }
+            View card = buildAmbientSessionCard(s);
+            add(ambientSessionsContainer, card, -2, i == 0 ? 0 : 10);
+        }
+    }
+
+    private View buildAmbientSessionCard(final LocalTodoStore.AmbientSession s) {
+        final boolean expanded = expandedSessionIds.contains(s.id);
+        final boolean isLive = VoiceRecordingService.active && VoiceRecordingService.ambientMode
+                && !s.organized && s.id == VoiceRecordingService.activeAmbientSessionId;
+
+        LinearLayout card = column();
+        card.setBackground(surface(s.organized ? CARD_DONE : STONE, 16, HAIRLINE));
+        card.setPadding(dp(14), dp(12), dp(14), dp(12));
+
+        // Header row (always visible; tap to expand / collapse)
+        LinearLayout headerWrap = column();
+        LinearLayout topRow = new LinearLayout(this);
+        topRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView badge = label(s.organized ? "已整理" : (isLive ? "记录中" : "未整理"), 10.5f,
+                s.organized ? TAG_I_INK : (isLive ? REC_ACTIVE : TAG_Q_INK));
+        badge.setBackground(surface(s.organized ? TAG_I_BG : (isLive ? REC_HALO : TAG_Q_BG), 8, 0));
+        badge.setPadding(dp(7), dp(2), dp(7), dp(2));
+        badge.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        topRow.addView(badge, new LinearLayout.LayoutParams(-2, -2));
+
+        String shortRange = extractShortTimeRange(s.content, s.startedAt);
+        String headerTitleText = shortRange.isEmpty() ? s.title : (shortRange + " · " + cleanSessionTitle(s.title));
+        TextView titleView = label(headerTitleText, 13, s.organized ? INK_SECONDARY : INK);
+        titleView.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        titleView.setSingleLine(true);
+        titleView.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(0, -2, 1);
+        titleLp.setMarginStart(dp(8));
+        titleLp.setMarginEnd(dp(6));
+        topRow.addView(titleView, titleLp);
+
+        TextView chevron = label(expanded ? "收起 ▴" : "展开 ▾", 11.5f, INK_MUTED);
+        topRow.addView(chevron, new LinearLayout.LayoutParams(-2, -2));
+        headerWrap.addView(topRow);
+
+        String displayContent = unsavedSessionDrafts.containsKey(s.id)
+                ? unsavedSessionDrafts.get(s.id) : s.content;
+        int lineCount = countNonEmptyLines(displayContent);
+        int charCount = displayContent == null ? 0 : displayContent.length();
+
+        if (!expanded) {
+            String preview = buildCollapsedPreview(displayContent);
+            TextView sub = label("共 " + lineCount + " 条 · " + charCount + " 字"
+                    + (preview.isEmpty() ? "" : (" · " + preview)), 12, INK_SECONDARY);
+            sub.setSingleLine(true);
+            sub.setEllipsize(TextUtils.TruncateAt.END);
+            add(headerWrap, sub, -2, 5);
+        }
+
+        headerWrap.setOnClickListener(v -> {
+            if (expandedSessionIds.contains(s.id)) {
+                // Auto-save any unsaved edits before collapsing so nothing is ever lost
+                if (!s.organized && unsavedSessionDrafts.containsKey(s.id)) {
+                    String draftText = unsavedSessionDrafts.remove(s.id);
+                    if (draftText != null) {
+                        localStore.updateAmbientSessionContent(s.id, draftText);
+                    }
+                }
+                if (activeEditingSessionId == s.id) {
+                    activeEditingSessionId = -1L;
+                    hideKeyboard();
+                }
+                expandedSessionIds.remove(s.id);
+            } else {
+                expandedSessionIds.add(s.id);
+            }
+            renderAmbientTranscript(true);
+        });
+        card.addView(headerWrap);
+
+        if (!expanded) {
+            return card;
+        }
+
+        // Expanded content
+        if (s.organized) {
+            // Strictly read-only view for organized sessions
+            TextView readOnlyText = label(displayContent == null || displayContent.isEmpty()
+                    ? "（无文字内容）" : displayContent, 13.5f, INK_SECONDARY);
+            readOnlyText.setBackground(surface(CARD, 12, HAIRLINE));
+            readOnlyText.setPadding(dp(12), dp(10), dp(12), dp(10));
+            readOnlyText.setLineSpacing(dp(4), 1.0f);
+            readOnlyText.setTextIsSelectable(true);
+            add(card, readOnlyText, -2, 10);
+
+            String orgTime = s.organizedAt > 0 ? ("（" + formatBeijing(s.organizedAt / 1000.0) + "）") : "";
+            TextView lockedNote = label("已上传整理纪要" + orgTime + " · 已锁定不可编辑", 11.5f, TAG_I_INK);
+            add(card, lockedNote, -2, 8);
+            return card;
+        }
+
+        // Editable body for unorganized sessions
+        final EditText editor = new EditText(this);
+        editor.setText(displayContent == null ? "" : displayContent);
+        editor.setTextSize(13.5f);
+        editor.setTextColor(INK);
+        editor.setHint("可直接点击编辑这段录音文字…");
+        editor.setHintTextColor(INK_MUTED);
+        editor.setBackground(surface(CARD, 12, HAIRLINE));
+        editor.setPadding(dp(12), dp(10), dp(12), dp(10));
+        editor.setLineSpacing(dp(4), 1.0f);
+        editor.setGravity(Gravity.TOP | Gravity.START);
+        editor.setMinLines(4);
+        editor.setOnFocusChangeListener((v, hasFocus) -> {
+            if (hasFocus) {
+                activeEditingSessionId = s.id;
+            } else if (activeEditingSessionId == s.id) {
+                activeEditingSessionId = -1L;
+            }
+        });
+        add(card, editor, -2, 10);
+
+        final Button saveBtn = pillButton("保存", false);
+        final Button delRangeBtn = pillButton("删时间段", false);
+        final Button delAllBtn = pillButton("删整段", false);
+        delAllBtn.setTextColor(DANGER_INK);
+        final Button organizeBtn = pillButton("整理纪要", true);
+
+        editor.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence cs, int st, int c, int a) {}
+            @Override public void onTextChanged(CharSequence cs, int st, int b, int c) {}
+            @Override public void afterTextChanged(Editable e) {
+                String cur = e.toString();
+                unsavedSessionDrafts.put(s.id, cur);
+                boolean dirty = !cur.trim().equals(s.content == null ? "" : s.content.trim());
+                saveBtn.setText(dirty ? "保存*" : "保存");
+            }
+        });
+
+        saveBtn.setOnClickListener(v -> {
+            String edited = editor.getText().toString().trim();
+            localStore.updateAmbientSessionContent(s.id, edited);
+            unsavedSessionDrafts.remove(s.id);
+            activeEditingSessionId = -1L;
+            editor.clearFocus();
+            hideKeyboard();
+            Toast.makeText(this, "已保存修改", Toast.LENGTH_SHORT).show();
+            renderAmbientTranscript(true);
+        });
+
+        delRangeBtn.setOnClickListener(v -> {
+            String curText = editor.getText().toString().trim();
+            localStore.updateAmbientSessionContent(s.id, curText);
+            unsavedSessionDrafts.remove(s.id);
+            activeEditingSessionId = -1L;
+            editor.clearFocus();
+            hideKeyboard();
+            openDeleteTimeRangeDialog(s.id, curText);
+        });
+
+        delAllBtn.setOnClickListener(v -> new AlertDialog.Builder(this)
+                .setTitle("删除这段录音文字？")
+                .setMessage("删除后不可恢复。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("删除", (d, w) -> {
+                    if (VoiceRecordingService.activeAmbientSessionId == s.id) {
+                        VoiceRecordingService.activeAmbientSessionId = -1L;
+                    }
+                    localStore.deleteAmbientSession(s.id);
+                    expandedSessionIds.remove(s.id);
+                    unsavedSessionDrafts.remove(s.id);
+                    if (activeEditingSessionId == s.id) activeEditingSessionId = -1L;
+                    renderAmbientTranscript(true);
+                })
+                .show());
+
+        organizeBtn.setOnClickListener(v -> {
+            String curText = editor.getText().toString().trim();
+            localStore.updateAmbientSessionContent(s.id, curText);
+            unsavedSessionDrafts.remove(s.id);
+            activeEditingSessionId = -1L;
+            editor.clearFocus();
+            hideKeyboard();
+            confirmOrganizeSessionNote(s, curText);
+        });
+
+        LinearLayout actionRow1 = new LinearLayout(this);
+        actionRow1.setGravity(Gravity.CENTER_VERTICAL);
+        actionRow1.addView(saveBtn, new LinearLayout.LayoutParams(-2, -2));
+        LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(-2, -2);
+        lp2.setMarginStart(dp(6));
+        actionRow1.addView(delRangeBtn, lp2);
+        LinearLayout.LayoutParams lp3 = new LinearLayout.LayoutParams(-2, -2);
+        lp3.setMarginStart(dp(6));
+        actionRow1.addView(delAllBtn, lp3);
+        actionRow1.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
+        LinearLayout.LayoutParams lp4 = new LinearLayout.LayoutParams(-2, -2);
+        lp4.setMarginStart(dp(6));
+        actionRow1.addView(organizeBtn, lp4);
+        add(card, actionRow1, -2, 10);
+
+        return card;
+    }
+
+    private static final class TimedLine {
+        final int lineIndex;
+        final String timeLabel;
+        final String preview;
+
+        TimedLine(int lineIndex, String timeLabel, String preview) {
+            this.lineIndex = lineIndex;
+            this.timeLabel = timeLabel;
+            this.preview = preview;
+        }
+    }
+
+    private void openDeleteTimeRangeDialog(final long sessionId, final String content) {
+        if (content == null || content.trim().isEmpty()) {
+            Toast.makeText(this, "当前记录为空", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final String[] lines = content.split("\\r?\\n");
+        final java.util.ArrayList<TimedLine> timed = new java.util.ArrayList<>();
+        java.util.regex.Pattern p = java.util.regex.Pattern.compile("^\\[([0-9]{2}:[0-9]{2}(?::[0-9]{2})?)\\]\\s*(.*)$");
+        for (int i = 0; i < lines.length; i++) {
+            java.util.regex.Matcher m = p.matcher(lines[i].trim());
+            if (m.matches()) {
+                String t = m.group(1);
+                String body = m.group(2) == null ? "" : m.group(2).trim();
+                String shortBody = body.length() > 18 ? (body.substring(0, 18) + "…") : body;
+                timed.add(new TimedLine(i, t, shortBody));
+            }
+        }
+        if (timed.isEmpty()) {
+            Toast.makeText(this, "这段记录中没有带时间戳的行，请直接编辑删除", Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        final int[] startIdx = {0};
+        final int[] endIdx = {timed.size() - 1};
+        final String[] allOptions = new String[timed.size()];
+        for (int i = 0; i < timed.size(); i++) {
+            TimedLine tl = timed.get(i);
+            allOptions[i] = tl.timeLabel + (tl.preview.isEmpty() ? "" : ("  " + tl.preview));
+        }
+
+        LinearLayout box = column();
+        box.setPadding(dp(20), dp(12), dp(20), dp(8));
+
+        TextView guide = label("选择起始与结束两个时间点，将删除该连续时间段内的全部转写文字：", 12.5f, INK_SECONDARY);
+        guide.setLineSpacing(dp(3), 1.0f);
+        box.addView(guide);
+
+        final Button startBtn = outlineButton("");
+        startBtn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        startBtn.setSingleLine(true);
+        startBtn.setEllipsize(TextUtils.TruncateAt.END);
+        add(box, startBtn, -2, 12);
+
+        final Button endBtn = outlineButton("");
+        endBtn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        endBtn.setSingleLine(true);
+        endBtn.setEllipsize(TextUtils.TruncateAt.END);
+        add(box, endBtn, -2, 8);
+
+        final TextView summaryView = label("", 12.5f, DANGER_INK);
+        summaryView.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        add(box, summaryView, -2, 12);
+
+        ScrollView previewScroll = new ScrollView(this);
+        previewScroll.setBackground(surface(STONE, 12, HAIRLINE));
+        final TextView previewView = label("", 12, INK_SECONDARY);
+        previewView.setPadding(dp(12), dp(8), dp(12), dp(8));
+        previewView.setLineSpacing(dp(3), 1.0f);
+        previewScroll.addView(previewView);
+        add(box, previewScroll, 130, 6);
+
+        final Runnable refreshPreview = () -> {
+            int sIdx = startIdx[0];
+            int eIdx = Math.max(sIdx, endIdx[0]);
+            endIdx[0] = eIdx;
+            TimedLine st = timed.get(sIdx);
+            TimedLine ed = timed.get(eIdx);
+            startBtn.setText("起始时间：" + st.timeLabel + (st.preview.isEmpty() ? "" : (" · " + st.preview)));
+            endBtn.setText("结束时间：" + ed.timeLabel + (ed.preview.isEmpty() ? "" : (" · " + ed.preview)));
+            int count = eIdx - sIdx + 1;
+            summaryView.setText("将删除 " + st.timeLabel + " 至 " + ed.timeLabel + " 共 " + count + " 条记录");
+
+            int delStartLine = st.lineIndex;
+            int delEndLineExclusive = (eIdx + 1 < timed.size()) ? timed.get(eIdx + 1).lineIndex : lines.length;
+            StringBuilder sb = new StringBuilder();
+            for (int k = delStartLine; k < delEndLineExclusive; k++) {
+                if (sb.length() > 0) sb.append("\n");
+                sb.append(lines[k]);
+                if (sb.length() > 1200) {
+                    sb.append("\n…");
+                    break;
+                }
+            }
+            previewView.setText(sb.toString());
+        };
+
+        startBtn.setOnClickListener(v -> new AlertDialog.Builder(this)
+                .setTitle("选择起始时间点")
+                .setSingleChoiceItems(allOptions, startIdx[0], (d, which) -> {
+                    startIdx[0] = which;
+                    if (endIdx[0] < which) endIdx[0] = which;
+                    refreshPreview.run();
+                    d.dismiss();
+                })
+                .setNegativeButton("取消", null)
+                .show());
+
+        endBtn.setOnClickListener(v -> {
+            int offset = startIdx[0];
+            int len = timed.size() - offset;
+            String[] endOptions = new String[len];
+            for (int i = 0; i < len; i++) endOptions[i] = allOptions[offset + i];
+            new AlertDialog.Builder(this)
+                    .setTitle("选择结束时间点")
+                    .setSingleChoiceItems(endOptions, Math.max(0, endIdx[0] - offset), (d, which) -> {
+                        endIdx[0] = offset + which;
+                        refreshPreview.run();
+                        d.dismiss();
+                    })
+                    .setNegativeButton("取消", null)
+                    .show();
+        });
+
+        refreshPreview.run();
+
+        new AlertDialog.Builder(this)
+                .setTitle("按时间段删除")
+                .setView(box)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("确认删除", (d, w) -> {
+                    int sIdx = startIdx[0];
+                    int eIdx = Math.max(sIdx, endIdx[0]);
+                    int delStartLine = timed.get(sIdx).lineIndex;
+                    int delEndLineExclusive = (eIdx + 1 < timed.size()) ? timed.get(eIdx + 1).lineIndex : lines.length;
+                    StringBuilder kept = new StringBuilder();
+                    for (int k = 0; k < lines.length; k++) {
+                        if (k >= delStartLine && k < delEndLineExclusive) continue;
+                        if (kept.length() > 0) kept.append("\n");
+                        kept.append(lines[k]);
+                    }
+                    String remaining = kept.toString().trim();
+                    localStore.updateAmbientSessionContent(sessionId, remaining);
+                    unsavedSessionDrafts.remove(sessionId);
+                    Toast.makeText(this, "已删除所选时间段内的 " + (eIdx - sIdx + 1) + " 条记录", Toast.LENGTH_SHORT).show();
+                    renderAmbientTranscript(true);
+                })
+                .show();
+    }
+
+    private static String cleanSessionTitle(String title) {
+        if (title == null) return "听写记录";
+        return title.replaceFirst("\\s*·\\s*[0-9]{2}:[0-9]{2}$", "").trim();
+    }
+
+    private static int countNonEmptyLines(String text) {
+        if (text == null || text.trim().isEmpty()) return 0;
+        int count = 0;
+        for (String line : text.split("\\r?\\n")) {
+            if (!line.trim().isEmpty()) count++;
+        }
+        return count;
+    }
+
+    private static String buildCollapsedPreview(String text) {
+        if (text == null || text.trim().isEmpty()) return "";
+        for (String line : text.split("\\r?\\n")) {
+            String clean = line.trim().replaceFirst("^\\[[0-9:]+\\]\\s*", "");
+            if (!clean.isEmpty()) return clean;
+        }
+        return "";
+    }
+
+    private static String extractShortTimeRange(String snippet, long fallbackMs) {
+        if (snippet != null && !snippet.isEmpty()) {
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\[([0-9]{2}:[0-9]{2})(?::[0-9]{2})?\\]").matcher(snippet);
+            String first = null, last = null;
+            while (m.find()) {
+                if (first == null) first = m.group(1);
+                last = m.group(1);
+            }
+            if (first != null && last != null) {
+                return first.equals(last) ? first : (first + "–" + last);
+            }
+        }
+        return fallbackMs > 0 ? formatClock(fallbackMs) : "";
     }
 
     private String extractTimeRange(String dayKey, String snippet) {
@@ -1572,66 +2007,30 @@ public final class MainActivity extends Activity {
         return dayKey + " " + formatClock(System.currentTimeMillis());
     }
 
-    private void confirmOrganizeAmbientNote() {
+    private void confirmOrganizeSessionNote(final LocalTodoStore.AmbientSession session, final String text) {
         if (sendingNote) return;
-        updateCallRecordingCardUi();
-        File file = VoiceFiles.ambientFile(this, selectedAmbientDay);
-        if (!file.isFile() || file.length() <= 0) {
-            ambientStatus.setText("当天还没有可整理的听写文字。");
+        if (session.organized) {
+            Toast.makeText(this, "该段记录已整理过，不可重复编辑或提交", Toast.LENGTH_SHORT).show();
             return;
         }
-        String offsetKey = "ambient_note_offset_" + selectedAmbientDay;
-        long lastOffset = saved.getLong(offsetKey, 0);
-        long fileLen = file.length();
-        String snippet;
-        try {
-            snippet = fileLen > lastOffset
-                    ? VoiceFiles.readFromByteOffset(file, lastOffset, MAX_NOTE_SEND)
-                    : VoiceFiles.readTailUtf8(file, MAX_NOTE_SEND * 2).trim();
-            if (snippet.length() > MAX_NOTE_SEND) snippet = snippet.substring(snippet.length() - MAX_NOTE_SEND);
-        } catch (IOException e) {
-            ambientStatus.setText("读取听写文字失败。");
+        if (text == null || text.trim().isEmpty()) {
+            Toast.makeText(this, "这段记录没有可整理的文字内容", Toast.LENGTH_SHORT).show();
             return;
         }
-        if (snippet.isEmpty()) {
-            ambientStatus.setText("没有新的听写文字需要整理。");
-            return;
-        }
-        String timeRange = extractTimeRange(selectedAmbientDay, snippet);
-
-        LinearLayout box = column();
-        box.setPadding(dp(20), dp(12), dp(20), dp(6));
-        TextView hint = label("时间：" + timeRange + "（与待办清单分开保存，详尽提炼关键点）", 12.5f, INK_SECONDARY);
-        box.addView(hint);
-
-        EditText editor = new EditText(this);
-        editor.setText(snippet);
-        editor.setTextSize(14);
-        editor.setTextColor(INK);
-        editor.setBackground(surface(STONE, 12, HAIRLINE));
-        editor.setPadding(dp(12), dp(10), dp(12), dp(10));
-        editor.setMinLines(6);
-        editor.setMaxLines(12);
-        editor.setGravity(Gravity.TOP | Gravity.START);
-        editor.setFilters(new InputFilter[]{new InputFilter.LengthFilter(MAX_NOTE_SEND)});
-        add(box, editor, -2, 10);
+        final String clipped = text.length() > MAX_NOTE_SEND ? text.substring(text.length() - MAX_NOTE_SEND) : text;
+        final String timeRange = extractTimeRange(session.dayKey, clipped);
 
         new AlertDialog.Builder(this)
-                .setTitle("整理为独立听写纪要")
-                .setView(box)
+                .setTitle("上传整理为独立纪要")
+                .setMessage("时间：" + timeRange + "（共 " + clipped.length() + " 字）\n\n上传后将生成独立纪要，并将该段文字标记为「已整理」移至底部（不可再编辑）。")
                 .setNegativeButton("取消", null)
-                .setPositiveButton("提交整理", (d, w) -> {
-                    String confirmed = editor.getText().toString().trim();
-                    if (!confirmed.isEmpty()) {
-                        submitNoteForOrganize(confirmed, extractTimeRange(selectedAmbientDay, confirmed), offsetKey, fileLen);
-                    }
-                })
+                .setPositiveButton("确认上传", (d, w) -> submitSessionNoteForOrganize(session.id, clipped, timeRange))
                 .show();
     }
 
-    private void submitNoteForOrganize(String text, String timeRange, String offsetKey, long fileLen) {
+    private void submitSessionNoteForOrganize(final long sessionId, final String text, final String timeRange) {
         sendingNote = true;
-        ambientStatus.setText("正在提交听写纪要整理…");
+        ambientStatus.setText("正在上传该段文字整理纪要…");
         String requestId = "note-" + UUID.randomUUID().toString();
         network.execute(() -> {
             try {
@@ -1640,17 +2039,25 @@ public final class MainActivity extends Activity {
                         .put("request_id", requestId)
                         .put("time_range", timeRange);
                 Api.post(endpointOrigin(), "/api/notes/organize", endpointToken(), body);
-                saved.edit().putLong(offsetKey, fileLen).apply();
+                localStore.markAmbientSessionOrganized(sessionId);
+                if (VoiceRecordingService.activeAmbientSessionId == sessionId) {
+                    VoiceRecordingService.activeAmbientSessionId = -1L;
+                }
                 main.post(() -> {
                     if (isDestroyed()) return;
                     sendingNote = false;
-                    ambientStatus.setText("已提交整理纪要（与待办分开保存）。");
-                    switchAmbientSub(AMBIENT_SUB_NOTES);
+                    expandedSessionIds.remove(sessionId);
+                    unsavedSessionDrafts.remove(sessionId);
+                    if (activeEditingSessionId == sessionId) activeEditingSessionId = -1L;
+                    Toast.makeText(this, "已上传整理纪要，该段已标记为已整理并移至底部", Toast.LENGTH_SHORT).show();
+                    renderAmbientTranscript(true);
+                    syncNotes(true);
                 });
             } catch (Exception e) {
                 main.post(() -> {
                     if (isDestroyed()) return;
                     sendingNote = false;
+                    Toast.makeText(this, "上传失败，请检查网络后重试", Toast.LENGTH_SHORT).show();
                     ambientStatus.setText("提交失败，请检查网络后重试。");
                 });
             }
@@ -1887,9 +2294,10 @@ public final class MainActivity extends Activity {
 
     private void exportAmbientDay() {
         updateCallRecordingCardUi();
-        File file = VoiceFiles.ambientFile(this, selectedAmbientDay);
-        if (!file.isFile() || file.length() <= 0) {
-            ambientStatus.setText("当天没有可导出的听写文件。");
+        localStore.importLegacyDayIfNeeded(this, selectedAmbientDay);
+        List<LocalTodoStore.AmbientSession> sessions = localStore.listAmbientSessions(selectedAmbientDay);
+        if (sessions.isEmpty()) {
+            ambientStatus.setText("当天没有可导出的听写记录。");
             return;
         }
         saved.edit().putString("ambient_export_day", selectedAmbientDay).apply();
@@ -2094,13 +2502,17 @@ public final class MainActivity extends Activity {
             }
             final String labelName = "音频转写 · " + displayName;
             try {
-                int segs = AudioFileTranscriber.transcribeToAmbient(
+                AudioFileTranscriber.Result res = AudioFileTranscriber.transcribeToAmbientDetailed(
                         appCtx, uri, labelName, lastMod,
                         (pct, count) -> {
                             VoiceRecordingService.callImportStatus = "正在离线转写音频（" + pct + "% · " + count + "段）…";
                             VoiceRecordingService.ambientVersion++;
                         });
-                VoiceRecordingService.callImportStatus = "已完成音频离线转写（共 " + segs + " 段）";
+                String sessionContent = res.transcriptText.isEmpty()
+                        ? "（该音频未识别出有效人声）" : res.transcriptText;
+                LocalTodoStore.getInstance(appCtx).createAmbientSession(
+                        res.dayKey, labelName, "import", lastMod, sessionContent, false);
+                VoiceRecordingService.callImportStatus = "已完成音频离线转写（共 " + res.segmentsCount + " 段）";
                 VoiceRecordingService.ambientVersion++;
             } catch (Exception e) {
                 VoiceRecordingService.callImportStatus = "音频转写失败：" + (e.getMessage() == null ? "格式不支持" : e.getMessage());
@@ -2330,16 +2742,40 @@ public final class MainActivity extends Activity {
             transcribePickedAudioUri(data.getData());
             return;
         }
+        if (code == EXPORT_AMBIENT) {
+            final String day = saved.getString("ambient_export_day", "");
+            if (!day.matches("[0-9]{4}-[0-9]{2}-[0-9]{2}")) return;
+            final Uri destination = data.getData();
+            network.execute(() -> {
+                String feedback = "已导出当天分段听写全文。";
+                try (OutputStream output = getContentResolver().openOutputStream(destination, "w")) {
+                    if (output == null) throw new IOException("无法写入目标文件");
+                    List<LocalTodoStore.AmbientSession> list = localStore.listAmbientSessions(day);
+                    StringBuilder sb = new StringBuilder();
+                    for (int i = 0; i < list.size(); i++) {
+                        LocalTodoStore.AmbientSession s = list.get(i);
+                        if (i > 0) sb.append("\n\n");
+                        sb.append("=== ").append(s.title)
+                                .append(s.organized ? " [已整理]" : " [未整理]").append(" ===\n")
+                                .append(s.content);
+                    }
+                    output.write(sb.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                } catch (IOException | SecurityException error) {
+                    feedback = "导出失败，转写全文仍保留在手机。";
+                }
+                String message = feedback;
+                main.post(() -> {
+                    if (!isDestroyed() && ambientStatus != null) ambientStatus.setText(message);
+                });
+            });
+            return;
+        }
         File sourceFile;
-        boolean isAmbient = (code == EXPORT_AMBIENT);
+        boolean isAmbient = false;
         if (code == EXPORT_TRANSCRIPT) {
             String session = saved.getString("voice_export", "");
             if (!session.matches("[0-9]+-[0-9a-f-]{36}")) return;
             sourceFile = new File(new File(new File(getFilesDir(), "voice"), session), "transcript.txt");
-        } else if (isAmbient) {
-            String day = saved.getString("ambient_export_day", "");
-            if (!day.matches("[0-9]{4}-[0-9]{2}-[0-9]{2}")) return;
-            sourceFile = VoiceFiles.ambientFile(this, day);
         } else {
             return;
         }
@@ -2526,7 +2962,6 @@ public final class MainActivity extends Activity {
     protected void onDestroy() {
         main.removeCallbacksAndMessages(null);
         network.shutdownNow();
-        localStore.close();
         super.onDestroy();
     }
 

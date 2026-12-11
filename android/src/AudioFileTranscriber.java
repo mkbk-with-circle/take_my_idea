@@ -31,11 +31,13 @@ final class AudioFileTranscriber {
 
     static final class Result {
         final int segmentsCount;
+        final String dayKey;
         final String timeRange;
         final String transcriptText;
 
-        Result(int segmentsCount, String timeRange, String transcriptText) {
+        Result(int segmentsCount, String dayKey, String timeRange, String transcriptText) {
             this.segmentsCount = segmentsCount;
+            this.dayKey = dayKey;
             this.timeRange = timeRange;
             this.transcriptText = transcriptText;
         }
@@ -198,7 +200,7 @@ final class AudioFileTranscriber {
                 VoiceFiles.appendAmbientLineAt(context, endWallMs, "（该段通话录音未识别出有效人声）");
             }
             if (listener != null) listener.onProgress(100, writtenSegments);
-            return new Result(writtenSegments, timeRange, collected.toString().trim());
+            return new Result(writtenSegments, VoiceFiles.dayKeyFor(startWallMs), timeRange, collected.toString().trim());
         } finally {
             if (codec != null) {
                 try { codec.stop(); } catch (Exception ignored) {}
