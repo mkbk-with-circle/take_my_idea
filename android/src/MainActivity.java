@@ -35,6 +35,7 @@ import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -1736,7 +1737,10 @@ public final class MainActivity extends Activity {
             readOnlyText.setVerticalScrollBarEnabled(true);
             readOnlyText.setMovementMethod(android.text.method.ScrollingMovementMethod.getInstance());
             enableNestedScroll(readOnlyText);
-            add(card, readOnlyText, -2, 8);
+            if (lineCount >= 2) {
+                add(card, buildTextScrubBar(readOnlyText), -2, 8);
+            }
+            add(card, readOnlyText, -2, 6);
             return card;
         }
 
@@ -1843,9 +1847,120 @@ public final class MainActivity extends Activity {
 
         // Place action toolbar ABOVE the editor so buttons are always immediately reachable
         add(card, actionRow1, -2, 10);
-        add(card, editor, -2, 8);
+        if (lineCount >= 2) {
+            add(card, buildTextScrubBar(editor), -2, 8);
+        }
+        add(card, editor, -2, 6);
 
         return card;
+    }
+
+    private View buildTextScrubBar(final TextView targetView) {
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setBackground(surface(CARD, 12, HAIRLINE));
+        row.setPadding(dp(10), dp(4), dp(10), dp(4));
+
+        final SeekBar bar = new SeekBar(this);
+        bar.setMax(1000);
+        bar.setProgress(0);
+        bar.setProgressTintList(ColorStateList.valueOf(INK));
+        bar.setThumbTintList(ColorStateList.valueOf(INK));
+        bar.setProgressBackgroundTintList(ColorStateList.valueOf(RING_CHECK));
+        LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(0, -2, 1);
+        barLp.setMarginEnd(dp(6));
+        row.addView(bar, barLp);
+
+        final TextView posLabel = label("0%", 11f, INK_SECONDARY);
+        posLabel.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        posLabel.setSingleLine(true);
+        row.addView(posLabel, new LinearLayout.LayoutParams(-2, -2));
+
+        final boolean[] isScrubbing = {false};
+
+        final Runnable refreshLabel = () -> {
+            android.text.Layout layout = targetView.getLayout();
+            CharSequence cs = targetView.getText();
+            String fullText = cs == null ? "" : cs.toString();
+            int pct = Math.round(bar.getProgress() / 10f);
+            String stamp = "";
+            if (layout != null && layout.getLineCount() > 0) {
+                int visibleH = Math.max(1, targetView.getHeight() - targetView.getTotalPaddingTop() - targetView.getTotalPaddingBottom());
+                int maxScroll = Math.max(0, layout.getHeight() - visibleH);
+                int lineIdx = maxScroll > 0
+                        ? layout.getLineForVertical(Math.max(0, targetView.getScrollY()))
+                        : Math.min(layout.getLineCount() - 1, Math.round((bar.getProgress() / 1000f) * (layout.getLineCount() - 1)));
+                int charStart = layout.getLineStart(Math.max(0, Math.min(lineIdx, layout.getLineCount() - 1)));
+                stamp = findNearestTimestamp(fullText, charStart);
+            }
+            posLabel.setText(stamp.isEmpty() ? (pct + "%") : (stamp + " · " + pct + "%"));
+        };
+
+        bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onStartTrackingTouch(SeekBar seekBar) {
+                isScrubbing[0] = true;
+                android.view.ViewParent p = seekBar.getParent();
+                if (p != null) p.requestDisallowInterceptTouchEvent(true);
+            }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar seekBar) {
+                isScrubbing[0] = false;
+                android.view.ViewParent p = seekBar.getParent();
+                if (p != null) p.requestDisallowInterceptTouchEvent(false);
+            }
+
+            @Override
+            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                if (fromUser) {
+                    android.text.Layout layout = targetView.getLayout();
+                    if (layout != null) {
+                        int visibleH = Math.max(1, targetView.getHeight() - targetView.getTotalPaddingTop() - targetView.getTotalPaddingBottom());
+                        int maxScroll = Math.max(0, layout.getHeight() - visibleH);
+                        if (maxScroll > 0) {
+                            int targetY = Math.round((progress / 1000f) * maxScroll);
+                            targetView.scrollTo(0, targetY);
+                        }
+                    }
+                }
+                refreshLabel.run();
+            }
+        });
+
+        targetView.setOnScrollChangeListener((v, scrollX, scrollY, oldScrollX, oldScrollY) -> {
+            if (isScrubbing[0]) return;
+            android.text.Layout layout = targetView.getLayout();
+            if (layout == null) return;
+            int visibleH = Math.max(1, targetView.getHeight() - targetView.getTotalPaddingTop() - targetView.getTotalPaddingBottom());
+            int maxScroll = Math.max(0, layout.getHeight() - visibleH);
+            if (maxScroll > 0) {
+                int progress = Math.max(0, Math.min(1000, Math.round((scrollY * 1000f) / maxScroll)));
+                if (bar.getProgress() != progress) {
+                    bar.setProgress(progress);
+                } else {
+                    refreshLabel.run();
+                }
+            }
+        });
+
+        targetView.post(refreshLabel);
+        return row;
+    }
+
+    private static String findNearestTimestamp(String text, int charOffset) {
+        if (text == null || text.isEmpty()) return "";
+        int safeOffset = Math.max(0, Math.min(charOffset, text.length()));
+        // Look at current line first, then search backwards for nearest [HH:mm:ss] or [HH:mm]
+        int lineEnd = text.indexOf('\n', safeOffset);
+        int searchEnd = lineEnd < 0 ? text.length() : lineEnd;
+        String prefix = text.substring(0, searchEnd);
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\[([0-9]{2}:[0-9]{2}(?::[0-9]{2})?)\\]").matcher(prefix);
+        String last = "";
+        while (m.find()) {
+            last = m.group(1);
+        }
+        return last;
     }
 
     private static void enableNestedScroll(View view) {
