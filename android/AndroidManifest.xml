@@ -1,5 +1,10 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="net.thoughttodo.app" android:versionCode="18" android:versionName="2.7">
+    package="net.thoughttodo.app" android:versionCode="19" android:versionName="2.8">
+    <queries>
+        <package android:name="com.netease.cloudmusic" />
+        <package android:name="com.netease.cloudmusic.lite" />
+        <package android:name="com.netease.cloudmusic.hd" />
+    </queries>
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />

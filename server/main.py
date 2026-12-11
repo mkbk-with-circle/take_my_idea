@@ -184,7 +184,7 @@ class Handler(BaseHTTPRequestHandler):
             raise APIError(415, "请求必须使用 JSON。")
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if not 1 <= length <= 262144:
+            if not 1 <= length <= 524288:
                 raise APIError(413, "请求大小超限。")
             value = json.loads(self.rfile.read(length))
             if not isinstance(value, dict):
@@ -394,7 +394,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(200, store.list_notes())
         if path == "/api/notes/organize" and method == "POST":
             body = self.body()
-            text = clean_text(body.get("text"), "听写原文", 12000)
+            text = clean_text(body.get("text"), "听写原文", 60000)
             request_id = body.get("request_id")
             if not isinstance(request_id, str) or not REQUEST_PATTERN.fullmatch(request_id):
                 raise APIError(400, "请求编号无效。")

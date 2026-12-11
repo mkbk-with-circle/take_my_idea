@@ -227,7 +227,7 @@ final class AudioFileTranscriber {
                     long segStartSamples = Math.max(0L, current16kSamples - samples.length);
                     long segWallMs = startWallMs + (segStartSamples * 1000L) / LocalSpeech.SAMPLE_RATE;
                     VoiceFiles.appendAmbientLineAt(context, segWallMs, text);
-                    if (collected != null && collected.length() < 12000) {
+                    if (collected != null) {
                         collected.append("[").append(timeFmt.format(new Date(segWallMs))).append("] ")
                                 .append(text.trim()).append("\n");
                     }

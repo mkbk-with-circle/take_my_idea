@@ -91,7 +91,7 @@ public final class MainActivity extends Activity {
     private static final int REQUEST_MEDIA_PROJECTION = 48;
     private static final int BLUETOOTH_PERMISSION = 49;
     private static final int MAX_DRAFT = 4000;
-    private static final int MAX_NOTE_SEND = 12000;
+    private static final int MAX_NOTE_SEND = 60000;
     private static final int TAB_CAPTURE = 0;
     private static final int TAB_AMBIENT = 1;
     private static final int TAB_LIST = 2;
@@ -117,7 +117,7 @@ public final class MainActivity extends Activity {
     // Ambient real-time transcription & separate organized notes tab views
     private Button ambientSubLiveBtn, ambientSubNotesBtn;
     private LinearLayout ambientLivePane, ambientNotesPane;
-    private Button ambientToggleBtn, ambientInternalBtn, ambientBtMicBtn, ambientDayBtn, ambientExportBtn, ambientNewSegBtn;
+    private Button ambientToggleBtn, ambientInternalBtn, ambientBtMicBtn, ambientExcludeNeteaseBtn, ambientDayBtn, ambientExportBtn, ambientNewSegBtn;
     private Button callRecFolderBtn, callAutoNoteBtn, callRecImportFileBtn;
     private TextView ambientStatus, callRecStatusView, ambientFileMeta, ambientLivePartialView;
     private LinearLayout ambientSessionsContainer;
@@ -437,12 +437,15 @@ public final class MainActivity extends Activity {
 
         LinearLayout routeRow = new LinearLayout(this);
         routeRow.setGravity(Gravity.CENTER_VERTICAL);
-        ambientInternalBtn = chipButton("手机内录：关");
+        ambientInternalBtn = chipButton("内录：按需");
         ambientInternalBtn.setOnClickListener(v -> toggleInternalAudioCapture());
         ambientBtMicBtn = chipButton("蓝牙保音乐");
         ambientBtMicBtn.setOnClickListener(v -> toggleBtMicPreference());
+        ambientExcludeNeteaseBtn = chipButton("屏蔽网易云");
+        ambientExcludeNeteaseBtn.setOnClickListener(v -> toggleExcludeNeteaseMusic());
         addChip(routeRow, ambientInternalBtn, false);
         addChip(routeRow, ambientBtMicBtn, true);
+        addChip(routeRow, ambientExcludeNeteaseBtn, true);
         add(controlCard, routeRow, -2, 10);
         updateAudioRouteChips();
 
@@ -1381,6 +1384,10 @@ public final class MainActivity extends Activity {
         return saved.getBoolean(VoiceRecordingService.PREF_FORCE_BT_MIC, false);
     }
 
+    private boolean isExcludeNeteaseEnabled() {
+        return saved.getBoolean(VoiceRecordingService.PREF_EXCLUDE_NETEASE, true);
+    }
+
     private Intent buildProjectionConsentIntent(MediaProjectionManager mpm) {
         if (Build.VERSION.SDK_INT >= 34) {
             return mpm.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay());
@@ -1398,7 +1405,7 @@ public final class MainActivity extends Activity {
                         && VoiceRecordingService.ambientMode
                         && VoiceRecordingService.internalAudioActive;
                 boolean on = runningWithInternal || isInternalCaptureEnabled();
-                ambientInternalBtn.setText(on ? "手机内录：开" : "手机内录：按需");
+                ambientInternalBtn.setText(on ? "内录：开" : "内录：按需");
                 styleChip(ambientInternalBtn, on);
             }
         }
@@ -1406,6 +1413,27 @@ public final class MainActivity extends Activity {
             boolean forceBt = isBtMicEnabled();
             ambientBtMicBtn.setText(forceBt ? "强制蓝牙麦" : "蓝牙保音乐");
             styleChip(ambientBtMicBtn, forceBt);
+        }
+        if (ambientExcludeNeteaseBtn != null) {
+            if (Build.VERSION.SDK_INT < 29) {
+                ambientExcludeNeteaseBtn.setVisibility(View.GONE);
+            } else {
+                ambientExcludeNeteaseBtn.setVisibility(View.VISIBLE);
+                boolean excl = isExcludeNeteaseEnabled();
+                ambientExcludeNeteaseBtn.setText(excl ? "屏蔽网易云" : "录网易云");
+                styleChip(ambientExcludeNeteaseBtn, excl);
+            }
+        }
+    }
+
+    private void toggleExcludeNeteaseMusic() {
+        boolean next = !isExcludeNeteaseEnabled();
+        saved.edit().putBoolean(VoiceRecordingService.PREF_EXCLUDE_NETEASE, next).apply();
+        updateAudioRouteChips();
+        if (VoiceRecordingService.active && VoiceRecordingService.ambientMode && VoiceRecordingService.internalAudioActive) {
+            Toast.makeText(this, next
+                    ? "已开启屏蔽网易云内录（重新点开一次「手机内录」后立即生效）"
+                    : "已取消屏蔽网易云内录（重新点开一次「手机内录」后立即生效）", Toast.LENGTH_SHORT).show();
         }
     }
 

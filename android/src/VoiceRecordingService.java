@@ -55,6 +55,12 @@ public final class VoiceRecordingService extends Service {
     static final String EXTRA_PROJECTION_DATA = "projection_result_data";
     static final String PREF_CAPTURE_INTERNAL = "capture_internal_audio_v2";
     static final String PREF_FORCE_BT_MIC = "force_bt_sco_mic";
+    static final String PREF_EXCLUDE_NETEASE = "exclude_netease_music";
+    private static final String[] NETEASE_PACKAGES = {
+            "com.netease.cloudmusic",
+            "com.netease.cloudmusic.lite",
+            "com.netease.cloudmusic.hd"
+    };
     private static final String PREF_AMBIENT_ON = "ambient_listening_on";
     private static final String CHANNEL = "voice_capture";
     private static final int NOTIFICATION = 76;
@@ -124,7 +130,7 @@ public final class VoiceRecordingService extends Service {
                             && !origin.isEmpty() && !token.isEmpty()) {
                         try {
                             String noteText = "【" + entry.sourceLabel + "】\n" + res.transcriptText;
-                            if (noteText.length() > 12000) noteText = noteText.substring(0, 12000);
+                            if (noteText.length() > 60000) noteText = noteText.substring(0, 60000);
                             JSONObject body = new JSONObject()
                                     .put("request_id", "call-" + UUID.randomUUID().toString())
                                     .put("time_range", res.timeRange)
@@ -288,11 +294,25 @@ public final class VoiceRecordingService extends Service {
         MediaProjection mp = mediaProjection;
         if (mp == null) return null;
         try {
-            AudioPlaybackCaptureConfiguration config = new AudioPlaybackCaptureConfiguration.Builder(mp)
-                    .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
-                    .addMatchingUsage(AudioAttributes.USAGE_GAME)
-                    .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
-                    .build();
+            SharedPreferences prefs = getSharedPreferences("thought_todo", MODE_PRIVATE);
+            boolean excludeNetease = prefs.getBoolean(PREF_EXCLUDE_NETEASE, true);
+            AudioPlaybackCaptureConfiguration.Builder configBuilder =
+                    new AudioPlaybackCaptureConfiguration.Builder(mp)
+                            .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                            .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                            .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN);
+            if (excludeNetease) {
+                for (String pkg : NETEASE_PACKAGES) {
+                    try {
+                        int uid = getPackageManager().getApplicationInfo(pkg, 0).uid;
+                        if (uid > 0) {
+                            configBuilder.excludeUid(uid);
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+            AudioPlaybackCaptureConfiguration config = configBuilder.build();
             int minBuf = AudioRecord.getMinBufferSize(LocalSpeech.SAMPLE_RATE,
                     AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
             AudioFormat fmt = new AudioFormat.Builder()
