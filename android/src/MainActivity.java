@@ -1720,22 +1720,27 @@ public final class MainActivity extends Activity {
 
         // Expanded content
         if (s.organized) {
-            // Strictly read-only view for organized sessions
+            // Status bar on top so long read-only transcripts never bury it
+            String orgTime = s.organizedAt > 0 ? ("（" + formatBeijing(s.organizedAt / 1000.0) + "）") : "";
+            TextView lockedNote = label("已上传整理纪要" + orgTime + " · 已锁定不可编辑", 11.5f, TAG_I_INK);
+            add(card, lockedNote, -2, 8);
+
+            // Strictly read-only bounded scrollable view for organized sessions
             TextView readOnlyText = label(displayContent == null || displayContent.isEmpty()
                     ? "（无文字内容）" : displayContent, 13.5f, INK_SECONDARY);
             readOnlyText.setBackground(surface(CARD, 12, HAIRLINE));
             readOnlyText.setPadding(dp(12), dp(10), dp(12), dp(10));
             readOnlyText.setLineSpacing(dp(4), 1.0f);
             readOnlyText.setTextIsSelectable(true);
-            add(card, readOnlyText, -2, 10);
-
-            String orgTime = s.organizedAt > 0 ? ("（" + formatBeijing(s.organizedAt / 1000.0) + "）") : "";
-            TextView lockedNote = label("已上传整理纪要" + orgTime + " · 已锁定不可编辑", 11.5f, TAG_I_INK);
-            add(card, lockedNote, -2, 8);
+            readOnlyText.setMaxHeight(dp(300));
+            readOnlyText.setVerticalScrollBarEnabled(true);
+            readOnlyText.setMovementMethod(android.text.method.ScrollingMovementMethod.getInstance());
+            enableNestedScroll(readOnlyText);
+            add(card, readOnlyText, -2, 8);
             return card;
         }
 
-        // Editable body for unorganized sessions
+        // Editable body for unorganized sessions: action toolbar pinned at TOP, bounded scrollable editor below
         final EditText editor = new EditText(this);
         editor.setText(displayContent == null ? "" : displayContent);
         editor.setTextSize(13.5f);
@@ -1747,6 +1752,9 @@ public final class MainActivity extends Activity {
         editor.setLineSpacing(dp(4), 1.0f);
         editor.setGravity(Gravity.TOP | Gravity.START);
         editor.setMinLines(4);
+        editor.setMaxHeight(dp(300));
+        editor.setVerticalScrollBarEnabled(true);
+        enableNestedScroll(editor);
         editor.setOnFocusChangeListener((v, hasFocus) -> {
             if (hasFocus) {
                 activeEditingSessionId = s.id;
@@ -1754,7 +1762,6 @@ public final class MainActivity extends Activity {
                 activeEditingSessionId = -1L;
             }
         });
-        add(card, editor, -2, 10);
 
         final Button saveBtn = pillButton("保存", false);
         final Button delRangeBtn = pillButton("删时间段", false);
@@ -1833,9 +1840,27 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams lp4 = new LinearLayout.LayoutParams(-2, -2);
         lp4.setMarginStart(dp(6));
         actionRow1.addView(organizeBtn, lp4);
+
+        // Place action toolbar ABOVE the editor so buttons are always immediately reachable
         add(card, actionRow1, -2, 10);
+        add(card, editor, -2, 8);
 
         return card;
+    }
+
+    private static void enableNestedScroll(View view) {
+        view.setOnTouchListener((v, event) -> {
+            if (v.canScrollVertically(1) || v.canScrollVertically(-1)) {
+                android.view.ViewParent parent = v.getParent();
+                if (parent != null) {
+                    int action = event.getAction() & android.view.MotionEvent.ACTION_MASK;
+                    parent.requestDisallowInterceptTouchEvent(
+                            action != android.view.MotionEvent.ACTION_UP
+                                    && action != android.view.MotionEvent.ACTION_CANCEL);
+                }
+            }
+            return false;
+        });
     }
 
     private static final class TimedLine {
