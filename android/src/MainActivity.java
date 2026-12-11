@@ -124,7 +124,7 @@ public final class MainActivity extends Activity {
     private Button notesRefreshBtn;
     private LinearLayout pendingNotesSection, pendingNotesContainer, notesCardsContainer;
     private int ambientSubTab = AMBIENT_SUB_LIVE;
-    private String selectedAmbientDay = "";
+    private String selectedAmbientDay = "ALL";
     private long lastRenderedAmbientVersion = -1;
     private long lastRenderedSessionsDigest = -1;
     private final java.util.Set<Long> expandedSessionIds = new java.util.HashSet<>();
@@ -1476,7 +1476,9 @@ public final class MainActivity extends Activity {
         if (isDestroyed() || VoiceRecordingService.active) return;
         hideKeyboard();
         VoiceRecordingService.error = null;
-        selectedAmbientDay = VoiceFiles.todayDateKey();
+        if (!"ALL".equals(selectedAmbientDay)) {
+            selectedAmbientDay = VoiceFiles.todayDateKey();
+        }
         voiceLaunchDeadline = SystemClock.elapsedRealtime() + 3000;
         ending = true;
         try {
@@ -1517,14 +1519,19 @@ public final class MainActivity extends Activity {
             if (!days.contains(key)) days.add(key);
         }
         java.util.Collections.sort(days, java.util.Collections.reverseOrder());
-        String[] labels = new String[days.size()];
-        for (int i = 0; i < days.size(); i++) {
-            labels[i] = days.get(i).equals(today) ? days.get(i) + "（今日）" : days.get(i);
+        java.util.ArrayList<String> options = new java.util.ArrayList<>();
+        options.add("ALL");
+        options.addAll(days);
+        String[] labels = new String[options.size()];
+        for (int i = 0; i < options.size(); i++) {
+            String key = options.get(i);
+            if ("ALL".equals(key)) labels[i] = "全部日期（所有未整理置顶）";
+            else labels[i] = key.equals(today) ? (key + "（今日）") : key;
         }
         new AlertDialog.Builder(this)
                 .setTitle("选择听写日期")
                 .setItems(labels, (d, which) -> {
-                    selectedAmbientDay = days.get(which);
+                    selectedAmbientDay = options.get(which);
                     expandedSessionIds.clear();
                     activeEditingSessionId = -1L;
                     renderAmbientTranscript(true);
@@ -1539,13 +1546,14 @@ public final class MainActivity extends Activity {
             selectedAmbientDay = VoiceFiles.todayDateKey();
         }
         String today = VoiceFiles.todayDateKey();
-        ambientDayBtn.setText(selectedAmbientDay.equals(today) ? "今日" : selectedAmbientDay.substring(5));
+        boolean allDays = "ALL".equals(selectedAmbientDay);
+        ambientDayBtn.setText(allDays ? "全部" : (selectedAmbientDay.equals(today) ? "今日" : selectedAmbientDay.substring(5)));
 
         // Update real-time interim speech preview immediately
         boolean ambientOn = VoiceRecordingService.active && VoiceRecordingService.ambientMode;
         String partial = VoiceRecordingService.livePartialText;
         if (ambientLivePartialView != null) {
-            if (ambientOn && selectedAmbientDay.equals(today) && partial != null && !partial.isEmpty()) {
+            if (ambientOn && (allDays || selectedAmbientDay.equals(today)) && partial != null && !partial.isEmpty()) {
                 ambientLivePartialView.setText("正在识别 · " + partial);
                 ambientLivePartialView.setVisibility(View.VISIBLE);
             } else {
@@ -1554,7 +1562,14 @@ public final class MainActivity extends Activity {
         }
 
         updateCallRecordingCardUi();
-        localStore.importLegacyDayIfNeeded(this, selectedAmbientDay);
+        if (allDays) {
+            localStore.importLegacyDayIfNeeded(this, today);
+            for (File f : VoiceFiles.listAmbientFiles(this)) {
+                localStore.importLegacyDayIfNeeded(this, f.getName().replace(".txt", ""));
+            }
+        } else {
+            localStore.importLegacyDayIfNeeded(this, selectedAmbientDay);
+        }
         List<LocalTodoStore.AmbientSession> sessions = localStore.listAmbientSessions(selectedAmbientDay);
 
         // Do not tear down the EditText while the user is actively typing inside a session card
@@ -1632,7 +1647,11 @@ public final class MainActivity extends Activity {
         topRow.addView(badge, new LinearLayout.LayoutParams(-2, -2));
 
         String shortRange = extractShortTimeRange(s.content, s.startedAt);
-        String headerTitleText = shortRange.isEmpty() ? s.title : (shortRange + " · " + cleanSessionTitle(s.title));
+        String dayPrefix = ("ALL".equals(selectedAmbientDay) && s.dayKey != null && s.dayKey.length() >= 10)
+                ? (s.dayKey.substring(5) + " ") : "";
+        String headerTitleText = shortRange.isEmpty()
+                ? (dayPrefix + s.title)
+                : (dayPrefix + shortRange + " · " + cleanSessionTitle(s.title));
         TextView titleView = label(headerTitleText, 13, s.organized ? INK_SECONDARY : INK);
         titleView.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         titleView.setSingleLine(true);
@@ -1652,12 +1671,26 @@ public final class MainActivity extends Activity {
         int charCount = displayContent == null ? 0 : displayContent.length();
 
         if (!expanded) {
+            LinearLayout previewRow = new LinearLayout(this);
+            previewRow.setGravity(Gravity.CENTER_VERTICAL);
             String preview = buildCollapsedPreview(displayContent);
             TextView sub = label("共 " + lineCount + " 条 · " + charCount + " 字"
                     + (preview.isEmpty() ? "" : (" · " + preview)), 12, INK_SECONDARY);
             sub.setSingleLine(true);
             sub.setEllipsize(TextUtils.TruncateAt.END);
-            add(headerWrap, sub, -2, 5);
+            previewRow.addView(sub, new LinearLayout.LayoutParams(0, -2, 1));
+            if (!s.organized) {
+                Button quickOrgBtn = pillButton("整理", true);
+                quickOrgBtn.setMinHeight(dp(26));
+                quickOrgBtn.setMinimumHeight(dp(26));
+                quickOrgBtn.setTextSize(11.5f);
+                quickOrgBtn.setPadding(dp(10), dp(3), dp(10), dp(3));
+                quickOrgBtn.setOnClickListener(v -> confirmOrganizeSessionNote(s, displayContent == null ? "" : displayContent.trim()));
+                LinearLayout.LayoutParams qLp = new LinearLayout.LayoutParams(-2, -2);
+                qLp.setMarginStart(dp(8));
+                previewRow.addView(quickOrgBtn, qLp);
+            }
+            add(headerWrap, previewRow, -2, 6);
         }
 
         headerWrap.setOnClickListener(v -> {
@@ -2294,16 +2327,20 @@ public final class MainActivity extends Activity {
 
     private void exportAmbientDay() {
         updateCallRecordingCardUi();
-        localStore.importLegacyDayIfNeeded(this, selectedAmbientDay);
+        boolean allDays = "ALL".equals(selectedAmbientDay);
+        if (!allDays) {
+            localStore.importLegacyDayIfNeeded(this, selectedAmbientDay);
+        }
         List<LocalTodoStore.AmbientSession> sessions = localStore.listAmbientSessions(selectedAmbientDay);
         if (sessions.isEmpty()) {
-            ambientStatus.setText("当天没有可导出的听写记录。");
+            ambientStatus.setText("当前没有可导出的听写记录。");
             return;
         }
         saved.edit().putString("ambient_export_day", selectedAmbientDay).apply();
+        String fileTag = allDays ? "全部" : selectedAmbientDay;
         Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("text/plain")
                 .addCategory(Intent.CATEGORY_OPENABLE)
-                .putExtra(Intent.EXTRA_TITLE, "随手待办-听写-" + selectedAmbientDay + ".txt");
+                .putExtra(Intent.EXTRA_TITLE, "随手待办-听写-" + fileTag + ".txt");
         try {
             startActivityForResult(intent, EXPORT_AMBIENT);
         } catch (android.content.ActivityNotFoundException error) {
@@ -2744,7 +2781,7 @@ public final class MainActivity extends Activity {
         }
         if (code == EXPORT_AMBIENT) {
             final String day = saved.getString("ambient_export_day", "");
-            if (!day.matches("[0-9]{4}-[0-9]{2}-[0-9]{2}")) return;
+            if (!"ALL".equals(day) && !day.matches("[0-9]{4}-[0-9]{2}-[0-9]{2}")) return;
             final Uri destination = data.getData();
             network.execute(() -> {
                 String feedback = "已导出当天分段听写全文。";

@@ -553,10 +553,13 @@ final class LocalTodoStore extends SQLiteOpenHelper {
     synchronized List<AmbientSession> listAmbientSessions(String dayKey) {
         List<AmbientSession> result = new ArrayList<>();
         SQLiteDatabase db = getReadableDatabase();
+        boolean allDays = dayKey == null || dayKey.isEmpty() || "ALL".equals(dayKey);
         try (Cursor c = db.query(
                 "ambient_sessions",
                 new String[]{"id", "day_key", "title", "source", "started_at", "updated_at", "content", "organized", "organized_at"},
-                "day_key=?", new String[]{dayKey}, null, null,
+                allDays ? null : "day_key=?",
+                allDays ? null : new String[]{dayKey},
+                null, null,
                 "organized ASC, updated_at DESC, id DESC"
         )) {
             while (c.moveToNext()) {
