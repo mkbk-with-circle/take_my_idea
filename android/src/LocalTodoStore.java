@@ -591,7 +591,7 @@ final class LocalTodoStore extends SQLiteOpenHelper {
         java.io.File legacyFile = VoiceFiles.ambientFile(context, dayKey);
         if (legacyFile != null && legacyFile.isFile() && legacyFile.length() > 0) {
             try {
-                String text = VoiceFiles.readAllUtf8(legacyFile, 256 * 1024).trim();
+                String text = VoiceFiles.readAllUtf8(legacyFile, Integer.MAX_VALUE).trim();
                 if (!text.isEmpty()) {
                     createAmbientSession(dayKey, "历史听写记录", "legacy",
                             legacyFile.lastModified(), text, false);

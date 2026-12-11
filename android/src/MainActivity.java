@@ -91,7 +91,6 @@ public final class MainActivity extends Activity {
     private static final int REQUEST_MEDIA_PROJECTION = 48;
     private static final int BLUETOOTH_PERMISSION = 49;
     private static final int MAX_DRAFT = 4000;
-    private static final int MAX_NOTE_SEND = 60000;
     private static final int TAB_CAPTURE = 0;
     private static final int TAB_AMBIENT = 1;
     private static final int TAB_LIST = 2;
@@ -2218,14 +2217,14 @@ public final class MainActivity extends Activity {
             Toast.makeText(this, "这段记录没有可整理的文字内容", Toast.LENGTH_SHORT).show();
             return;
         }
-        final String clipped = text.length() > MAX_NOTE_SEND ? text.substring(text.length() - MAX_NOTE_SEND) : text;
-        final String timeRange = extractTimeRange(session.dayKey, clipped);
+        final String fullText = text.trim();
+        final String timeRange = extractTimeRange(session.dayKey, fullText);
 
         new AlertDialog.Builder(this)
                 .setTitle("上传整理为独立纪要")
-                .setMessage("时间：" + timeRange + "（共 " + clipped.length() + " 字）\n\n上传后将生成独立纪要，并将该段文字标记为「已整理」移至底部（不可再编辑）。")
+                .setMessage("时间：" + timeRange + "（共 " + fullText.length() + " 字）\n\n上传后将生成独立纪要，并将该段文字标记为「已整理」移至底部（不可再编辑）。")
                 .setNegativeButton("取消", null)
-                .setPositiveButton("确认上传", (d, w) -> submitSessionNoteForOrganize(session.id, clipped, timeRange))
+                .setPositiveButton("确认上传", (d, w) -> submitSessionNoteForOrganize(session.id, fullText, timeRange))
                 .show();
     }
 

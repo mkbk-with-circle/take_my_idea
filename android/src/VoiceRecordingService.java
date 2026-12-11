@@ -130,7 +130,6 @@ public final class VoiceRecordingService extends Service {
                             && !origin.isEmpty() && !token.isEmpty()) {
                         try {
                             String noteText = "【" + entry.sourceLabel + "】\n" + res.transcriptText;
-                            if (noteText.length() > 60000) noteText = noteText.substring(0, 60000);
                             JSONObject body = new JSONObject()
                                     .put("request_id", "call-" + UUID.randomUUID().toString())
                                     .put("time_range", res.timeRange)

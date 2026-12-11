@@ -176,7 +176,7 @@ class Antigravity:
         prompt = NOTE_PROMPT + "\n\n无需运行工具、读取文件或访问网页，仅输出符合 schema 的 JSON。\n" + json.dumps(record, ensure_ascii=False)
         args = [self.executable, "--input-format", "stream-json", "--output-format", "stream-json",
                 "--json-schema", json.dumps(NOTE_SCHEMA), "--model", self.model,
-                "--effort", self.effort, "--disable-slash-commands", "--print-timeout", "75s", "--sandbox"]
+                "--effort", self.effort, "--disable-slash-commands", "--print-timeout", "180s", "--sandbox"]
         inherited = ("PATH", "LANG", "LC_ALL", "USER", "LOGNAME", "TMPDIR",
                      "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
                      "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR")
@@ -185,7 +185,7 @@ class Antigravity:
         event = json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False)
         try:
             result = subprocess.run(args, input=event + "\n", capture_output=True, encoding="utf-8",
-                                    timeout=85, cwd=self.workdir, env=env)
+                                    timeout=195, cwd=self.workdir, env=env)
         except subprocess.TimeoutExpired:
             raise OrganizerError("Gemini 整理纪要超时，原文已保留。") from None
         except OSError:
