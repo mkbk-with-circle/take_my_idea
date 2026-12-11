@@ -30,13 +30,15 @@ final class CallRecordingScanner {
         final String name;
         final String sourceLabel;
         final long lastModified;
+        final long sizeBytes;
 
-        AudioEntry(String docId, Uri uri, String name, String sourceLabel, long lastModified) {
+        AudioEntry(String docId, Uri uri, String name, String sourceLabel, long lastModified, long sizeBytes) {
             this.docId = docId;
             this.uri = uri;
             this.name = name;
             this.sourceLabel = sourceLabel;
             this.lastModified = lastModified;
+            this.sizeBytes = sizeBytes;
         }
     }
 
@@ -88,9 +90,34 @@ final class CallRecordingScanner {
 
         List<AudioEntry> found = new ArrayList<>();
         scanDirectory(context.getContentResolver(), treeUri, rootDocId, "通话录音",
-                watchSince, now, imported, 0, found);
+                watchSince, now, imported, false, 0, found);
 
         Collections.sort(found, Comparator.comparingLong(a -> a.lastModified));
+        return found;
+    }
+
+    /** Lists all recent recordings in the authorized folder (newest first) for 1-tap quick import. */
+    static List<AudioEntry> listRecentRecordings(Context context, int limit) {
+        SharedPreferences prefs = context.getSharedPreferences("thought_todo", Context.MODE_PRIVATE);
+        String raw = prefs.getString(PREF_TREE_URI, "");
+        if (raw == null || raw.isEmpty()) return Collections.emptyList();
+
+        Uri treeUri;
+        String rootDocId;
+        try {
+            treeUri = Uri.parse(raw);
+            rootDocId = DocumentsContract.getTreeDocumentId(treeUri);
+        } catch (Exception e) {
+            return Collections.emptyList();
+        }
+
+        List<AudioEntry> found = new ArrayList<>();
+        scanDirectory(context.getContentResolver(), treeUri, rootDocId, "系统录音",
+                0L, System.currentTimeMillis(), Collections.emptySet(), true, 0, found);
+        Collections.sort(found, (a, b) -> Long.compare(b.lastModified, a.lastModified));
+        if (limit > 0 && found.size() > limit) {
+            return new ArrayList<>(found.subList(0, limit));
+        }
         return found;
     }
 
@@ -113,7 +140,7 @@ final class CallRecordingScanner {
 
     private static void scanDirectory(ContentResolver resolver, Uri treeUri, String parentDocId,
                                       String folderLabel, long watchSince, long now,
-                                      Set<String> imported, int depth, List<AudioEntry> out) {
+                                      Set<String> imported, boolean includeAll, int depth, List<AudioEntry> out) {
         if (depth > 2) return;
         Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId);
         String[] projection = new String[]{
@@ -136,22 +163,25 @@ final class CallRecordingScanner {
                 if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
                     String lower = name.toLowerCase(Locale.ROOT);
                     // Only descend into relevant call/app recorder subdirectories
-                    if (lower.contains("call") || lower.contains("app") || lower.contains("rec") || lower.contains("voice")) {
+                    if (includeAll || lower.contains("call") || lower.contains("app") || lower.contains("rec") || lower.contains("voice")) {
                         String subLabel = lower.contains("app") ? "应用语音通话双端录音"
-                                : lower.contains("call") ? "电话双端录音" : "通话录音";
-                        scanDirectory(resolver, treeUri, docId, subLabel, watchSince, now, imported, depth + 1, out);
+                                : lower.contains("call") ? "电话双端录音" : "系统录音";
+                        scanDirectory(resolver, treeUri, docId, subLabel, watchSince, now, imported, includeAll, depth + 1, out);
                     }
                     continue;
                 }
 
                 if (!isAudioFile(name, mime)) continue;
-                if (size < 2048L || lastMod < watchSince) continue;
-                // Wait at least 2 seconds after last write so system recorder finished flushing
-                if (now - lastMod < 2000L) continue;
-                if (imported.contains(docId)) continue;
+                if (size < 2048L) continue;
+                if (!includeAll) {
+                    if (lastMod < watchSince) continue;
+                    // Wait at least 2 seconds after last write so system recorder finished flushing
+                    if (now - lastMod < 2000L) continue;
+                    if (imported.contains(docId)) continue;
+                }
 
                 Uri docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
-                out.add(new AudioEntry(docId, docUri, name, labelFromName(name, folderLabel), lastMod));
+                out.add(new AudioEntry(docId, docUri, name, labelFromName(name, folderLabel), lastMod, size));
             }
         } catch (Exception ignored) {
         }

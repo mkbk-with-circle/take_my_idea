@@ -2671,12 +2671,63 @@ public final class MainActivity extends Activity {
     }
 
     private void pickAudioFileToTranscribe() {
-        if (VoiceRecordingService.IMPORTING_CALL.get()) return;
+        if (VoiceRecordingService.IMPORTING_CALL.get()) {
+            Toast.makeText(this, "当前正在转写音频，请稍候完成", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (CallRecordingScanner.hasAuthorizedFolder(this)) {
+            openQuickImportDialog();
+        } else {
+            openSystemAudioFilePicker();
+        }
+    }
+
+    private void openQuickImportDialog() {
+        Toast.makeText(this, "正在读取通话与系统录音列表…", Toast.LENGTH_SHORT).show();
+        final android.content.Context appCtx = getApplicationContext();
+        network.execute(() -> {
+            final List<CallRecordingScanner.AudioEntry> entries = CallRecordingScanner.listRecentRecordings(appCtx, 40);
+            main.post(() -> {
+                if (isDestroyed()) return;
+                if (entries.isEmpty()) {
+                    new AlertDialog.Builder(this)
+                            .setTitle("快捷导入通话 / 系统录音")
+                            .setMessage("在已授权的 MIUI/sound_recorder 目录中暂未找到录音文件。\n\n你可以直接从其他目录手动选择音频文件。")
+                            .setNegativeButton("取消", null)
+                            .setPositiveButton("从其他目录选择…", (d, w) -> openSystemAudioFilePicker())
+                            .show();
+                    return;
+                }
+                String[] labels = new String[entries.size()];
+                for (int i = 0; i < entries.size(); i++) {
+                    CallRecordingScanner.AudioEntry e = entries.get(i);
+                    String when = e.lastModified > 0 ? formatBeijing(e.lastModified / 1000.0) : "";
+                    String sizeStr = formatFileSize(e.sizeBytes);
+                    labels[i] = when + " · " + sizeStr + "\n" + e.sourceLabel + " · " + e.name;
+                }
+                new AlertDialog.Builder(this)
+                        .setTitle("快捷导入通话 / 系统录音（最新在前）")
+                        .setItems(labels, (d, which) -> transcribePickedAudioUri(entries.get(which).uri))
+                        .setNeutralButton("从其他目录选择…", (d, w) -> openSystemAudioFilePicker())
+                        .setNegativeButton("取消", null)
+                        .show();
+            });
+        });
+    }
+
+    private static String formatFileSize(long bytes) {
+        if (bytes >= 1024L * 1024L) {
+            return String.format(Locale.ROOT, "%.1f MB", bytes / (1024.0 * 1024.0));
+        }
+        return Math.max(1L, (bytes + 1023L) / 1024L) + " KB";
+    }
+
+    private void openSystemAudioFilePicker() {
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("audio/*");
         try {
-            Uri initial = Uri.parse("content://com.android.externalstorage.documents/document/primary%3AMIUI%2Fsound_recorder");
+            Uri initial = Uri.parse("content://com.android.externalstorage.documents/document/primary%3AMIUI%2Fsound_recorder%2Fcall_rec");
             intent.putExtra(android.provider.DocumentsContract.EXTRA_INITIAL_URI, initial);
         } catch (Exception ignored) {
         }

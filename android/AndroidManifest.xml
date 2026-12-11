@@ -1,5 +1,5 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="net.thoughttodo.app" android:versionCode="20" android:versionName="2.9">
+    package="net.thoughttodo.app" android:versionCode="21" android:versionName="2.10">
     <queries>
         <package android:name="com.netease.cloudmusic" />
         <package android:name="com.netease.cloudmusic.lite" />
