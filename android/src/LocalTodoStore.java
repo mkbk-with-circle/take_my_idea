@@ -533,7 +533,7 @@ final class LocalTodoStore extends SQLiteOpenHelper {
     synchronized boolean deleteAmbientSession(long sessionId) {
         if (sessionId <= 0) return false;
         SQLiteDatabase db = getWritableDatabase();
-        return db.delete("ambient_sessions", "id=? AND organized=0",
+        return db.delete("ambient_sessions", "id=?",
                 new String[]{String.valueOf(sessionId)}) > 0;
     }
 

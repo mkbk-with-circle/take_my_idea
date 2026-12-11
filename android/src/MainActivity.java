@@ -128,6 +128,7 @@ public final class MainActivity extends Activity {
     private long lastRenderedAmbientVersion = -1;
     private long lastRenderedSessionsDigest = -1;
     private final java.util.Set<Long> expandedSessionIds = new java.util.HashSet<>();
+    private final java.util.Set<Long> expandedNoteIds = new java.util.HashSet<>();
     private final java.util.Map<Long, String> unsavedSessionDrafts = new java.util.HashMap<>();
     private long activeEditingSessionId = -1L;
     private boolean syncingNotes, sendingNote, pendingAmbientStartAfterBt, pendingLiveAttachProjection;
@@ -1748,10 +1749,28 @@ public final class MainActivity extends Activity {
 
         // Expanded content
         if (s.organized) {
-            // Status bar on top so long read-only transcripts never bury it
+            // Status bar + delete button on top (locked read-only, still deletable)
+            LinearLayout lockedBar = new LinearLayout(this);
+            lockedBar.setGravity(Gravity.CENTER_VERTICAL);
             String orgTime = s.organizedAt > 0 ? ("（" + formatBeijing(s.organizedAt / 1000.0) + "）") : "";
-            TextView lockedNote = label("已上传整理纪要" + orgTime + " · 已锁定不可编辑", 11.5f, TAG_I_INK);
-            add(card, lockedNote, -2, 8);
+            TextView lockedNote = label("已整理" + orgTime + " · 不可编辑", 11.5f, TAG_I_INK);
+            lockedBar.addView(lockedNote, new LinearLayout.LayoutParams(0, -2, 1));
+            Button delLockedBtn = pillButton("删除", false);
+            delLockedBtn.setTextColor(DANGER_INK);
+            delLockedBtn.setOnClickListener(v -> new AlertDialog.Builder(this)
+                    .setTitle("删除这段已整理的文字记录？")
+                    .setMessage("仅删除手机本地的原始文字记录，不会影响已生成的纪要。")
+                    .setNegativeButton("取消", null)
+                    .setPositiveButton("删除", (d, w) -> {
+                        localStore.deleteAmbientSession(s.id);
+                        expandedSessionIds.remove(s.id);
+                        renderAmbientTranscript(true);
+                    })
+                    .show());
+            LinearLayout.LayoutParams delLp = new LinearLayout.LayoutParams(-2, -2);
+            delLp.setMarginStart(dp(8));
+            lockedBar.addView(delLockedBtn, delLp);
+            add(card, lockedBar, -2, 8);
 
             // Strictly read-only bounded scrollable view for organized sessions
             TextView readOnlyText = label(displayContent == null || displayContent.isEmpty()
@@ -2355,12 +2374,15 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private View buildNoteCard(LocalTodoStore.TranscriptNote note) {
+    private View buildNoteCard(final LocalTodoStore.TranscriptNote note) {
+        final boolean expanded = expandedNoteIds.contains(note.id);
         LinearLayout card = column();
         card.setBackground(surface(CARD, 22, HAIRLINE));
-        card.setPadding(dp(18), dp(16), dp(18), dp(16));
+        card.setPadding(dp(18), dp(15), dp(18), dp(15));
 
-        // Top row: explicit time badge
+        // Tappable header (always visible; collapsed by default)
+        LinearLayout headerWrap = column();
+
         LinearLayout top = new LinearLayout(this);
         top.setGravity(Gravity.CENTER_VERTICAL);
         String timeStr = (note.timeRange != null && !note.timeRange.isEmpty())
@@ -2368,45 +2390,59 @@ public final class MainActivity extends Activity {
         TextView timePill = label(timeStr, 11.5f, TAG_I_INK);
         timePill.setBackground(surface(TAG_I_BG, 10, 0));
         timePill.setPadding(dp(9), dp(3), dp(9), dp(3));
+        timePill.setSingleLine(true);
         top.addView(timePill, new LinearLayout.LayoutParams(-2, -2));
+
         View sp = new View(this);
         top.addView(sp, new LinearLayout.LayoutParams(0, 1, 1));
-        TextView kpCount = label(note.keyPoints.size() + " 条关键点", 11.5f, INK_MUTED);
+
+        TextView kpCount = label(note.keyPoints.size() + " 条要点", 11.5f, INK_MUTED);
+        kpCount.setSingleLine(true);
         top.addView(kpCount, new LinearLayout.LayoutParams(-2, -2));
-        card.addView(top);
+
+        TextView chevron = label(expanded ? "收起 ▴" : "展开 ▾", 11.5f, INK_MUTED);
+        chevron.setSingleLine(true);
+        LinearLayout.LayoutParams chevLp = new LinearLayout.LayoutParams(-2, -2);
+        chevLp.setMarginStart(dp(8));
+        top.addView(chevron, chevLp);
+        headerWrap.addView(top);
 
         // Title
-        TextView titleView = label(note.title, 16, INK);
+        TextView titleView = label(note.title, 15.5f, INK);
         titleView.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         titleView.setLineSpacing(dp(3), 1.0f);
-        titleView.setTextIsSelectable(true);
-        add(card, titleView, -2, 10);
-
-        // Summary
-        if (note.summary != null && !note.summary.isEmpty()) {
-            TextView summaryView = label(note.summary, 13.5f, INK_SECONDARY);
-            summaryView.setLineSpacing(dp(4), 1.0f);
-            summaryView.setTextIsSelectable(true);
-            add(card, summaryView, -2, 8);
+        if (!expanded) {
+            titleView.setMaxLines(2);
+            titleView.setEllipsize(TextUtils.TruncateAt.END);
         }
+        add(headerWrap, titleView, -2, 8);
 
-        // Rich Key Points list (never truncated!)
-        if (!note.keyPoints.isEmpty()) {
-            LinearLayout pointsBox = column();
-            pointsBox.setBackground(surface(CANVAS, 14, HAIRLINE));
-            pointsBox.setPadding(dp(13), dp(11), dp(13), dp(11));
-            for (int i = 0; i < note.keyPoints.size(); i++) {
-                TextView pt = label("•  " + note.keyPoints.get(i), 13.5f, INK);
-                pt.setLineSpacing(dp(4), 1.0f);
-                pt.setTextIsSelectable(true);
-                add(pointsBox, pt, -2, i == 0 ? 0 : 7);
+        if (!expanded) {
+            String preview = (note.summary != null && !note.summary.isEmpty())
+                    ? note.summary
+                    : (!note.keyPoints.isEmpty() ? note.keyPoints.get(0) : "");
+            if (!preview.isEmpty()) {
+                TextView prevView = label(preview.replace('\n', ' '), 12.5f, INK_SECONDARY);
+                prevView.setSingleLine(true);
+                prevView.setEllipsize(TextUtils.TruncateAt.END);
+                add(headerWrap, prevView, -2, 5);
             }
-            add(card, pointsBox, -2, 12);
         }
 
-        // Footer actions
-        LinearLayout foot = new LinearLayout(this);
-        foot.setGravity(Gravity.CENTER_VERTICAL);
+        headerWrap.setOnClickListener(v -> {
+            if (expandedNoteIds.contains(note.id)) expandedNoteIds.remove(note.id);
+            else expandedNoteIds.add(note.id);
+            renderNotesList();
+        });
+        card.addView(headerWrap);
+
+        if (!expanded) {
+            return card;
+        }
+
+        // Top action bar (always immediately reachable without scrolling)
+        LinearLayout actions = new LinearLayout(this);
+        actions.setGravity(Gravity.CENTER_VERTICAL);
         Button srcBtn = pillButton("查看原文", false);
         srcBtn.setOnClickListener(v -> openNoteSourceDialog(note));
         Button copyBtn = pillButton("复制", false);
@@ -2415,14 +2451,43 @@ public final class MainActivity extends Activity {
         delBtn.setTextColor(DANGER_INK);
         delBtn.setOnClickListener(v -> deleteNoteConfirm(note));
 
-        foot.addView(srcBtn, new LinearLayout.LayoutParams(-2, -2));
+        actions.addView(srcBtn, new LinearLayout.LayoutParams(-2, -2));
         LinearLayout.LayoutParams cpLp = new LinearLayout.LayoutParams(-2, -2);
         cpLp.setMarginStart(dp(8));
-        foot.addView(copyBtn, cpLp);
-        View sp2 = new View(this);
-        foot.addView(sp2, new LinearLayout.LayoutParams(0, 1, 1));
-        foot.addView(delBtn, new LinearLayout.LayoutParams(-2, -2));
-        add(card, foot, -2, 12);
+        actions.addView(copyBtn, cpLp);
+        actions.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1));
+        actions.addView(delBtn, new LinearLayout.LayoutParams(-2, -2));
+        add(card, actions, -2, 10);
+
+        // Combine summary + key points into one clean bounded scrollable body with scrub bar
+        StringBuilder bodySb = new StringBuilder();
+        if (note.summary != null && !note.summary.isEmpty()) {
+            bodySb.append(note.summary.trim());
+        }
+        if (!note.keyPoints.isEmpty()) {
+            if (bodySb.length() > 0) bodySb.append("\n\n");
+            for (int i = 0; i < note.keyPoints.size(); i++) {
+                if (i > 0) bodySb.append("\n\n");
+                bodySb.append("•  ").append(note.keyPoints.get(i));
+            }
+        }
+        String fullBody = bodySb.toString();
+        if (!fullBody.isEmpty()) {
+            TextView bodyView = label(fullBody, 13.5f, INK);
+            bodyView.setBackground(surface(CANVAS, 14, HAIRLINE));
+            bodyView.setPadding(dp(13), dp(11), dp(13), dp(11));
+            bodyView.setLineSpacing(dp(4), 1.0f);
+            bodyView.setTextIsSelectable(true);
+            bodyView.setMaxHeight(dp(320));
+            bodyView.setVerticalScrollBarEnabled(true);
+            bodyView.setMovementMethod(android.text.method.ScrollingMovementMethod.getInstance());
+            enableNestedScroll(bodyView);
+
+            if (countNonEmptyLines(fullBody) >= 2) {
+                add(card, buildTextScrubBar(bodyView), -2, 8);
+            }
+            add(card, bodyView, -2, 6);
+        }
 
         return card;
     }
