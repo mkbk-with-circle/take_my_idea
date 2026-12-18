@@ -127,8 +127,11 @@ public final class MainActivity extends Activity {
     private String selectedAmbientDay = "ALL";
     private long lastRenderedAmbientVersion = -1;
     private long lastRenderedSessionsDigest = -1;
+    private long lastRenderedNotesDigest = -1;
     private final java.util.Set<Long> expandedSessionIds = new java.util.HashSet<>();
     private final java.util.Set<Long> expandedNoteIds = new java.util.HashSet<>();
+    private final java.util.Map<Long, Integer> sessionScrollProgress = new java.util.HashMap<>();
+    private final java.util.Map<Long, Integer> noteScrollProgress = new java.util.HashMap<>();
     private final java.util.Map<Long, String> unsavedSessionDrafts = new java.util.HashMap<>();
     private long activeEditingSessionId = -1L;
     private boolean syncingNotes, sendingNote, pendingAmbientStartAfterBt, pendingLiveAttachProjection;
@@ -1615,8 +1618,8 @@ public final class MainActivity extends Activity {
             digest = digest * 31L + (expandedSessionIds.contains(s.id) ? 7L : 3L);
         }
         digest = digest * 31L + VoiceRecordingService.activeAmbientSessionId;
-        if (!force && digest == lastRenderedSessionsDigest
-                && VoiceRecordingService.ambientVersion == lastRenderedAmbientVersion) {
+        if (!force && digest == lastRenderedSessionsDigest) {
+            lastRenderedAmbientVersion = VoiceRecordingService.ambientVersion;
             return;
         }
         lastRenderedSessionsDigest = digest;
@@ -1784,7 +1787,7 @@ public final class MainActivity extends Activity {
             readOnlyText.setMovementMethod(android.text.method.ScrollingMovementMethod.getInstance());
             enableNestedScroll(readOnlyText);
             if (lineCount >= 2) {
-                add(card, buildTextScrubBar(readOnlyText), -2, 8);
+                add(card, buildTextScrubBar(readOnlyText, sessionScrollProgress, s.id), -2, 8);
             }
             add(card, readOnlyText, -2, 6);
             return card;
@@ -1894,22 +1897,27 @@ public final class MainActivity extends Activity {
         // Place action toolbar ABOVE the editor so buttons are always immediately reachable
         add(card, actionRow1, -2, 10);
         if (lineCount >= 2) {
-            add(card, buildTextScrubBar(editor), -2, 8);
+            add(card, buildTextScrubBar(editor, sessionScrollProgress, s.id), -2, 8);
         }
         add(card, editor, -2, 6);
 
         return card;
     }
 
-    private View buildTextScrubBar(final TextView targetView) {
+    private View buildTextScrubBar(final TextView targetView,
+                                   final java.util.Map<Long, Integer> scrollStore,
+                                   final long itemId) {
         LinearLayout row = new LinearLayout(this);
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setBackground(surface(CARD, 12, HAIRLINE));
         row.setPadding(dp(10), dp(4), dp(10), dp(4));
 
+        final Integer savedObj = scrollStore.get(itemId);
+        final int initialProgress = savedObj == null ? 0 : Math.max(0, Math.min(1000, savedObj));
+
         final SeekBar bar = new SeekBar(this);
         bar.setMax(1000);
-        bar.setProgress(0);
+        bar.setProgress(initialProgress);
         bar.setProgressTintList(ColorStateList.valueOf(INK));
         bar.setThumbTintList(ColorStateList.valueOf(INK));
         bar.setProgressBackgroundTintList(ColorStateList.valueOf(RING_CHECK));
@@ -1917,7 +1925,7 @@ public final class MainActivity extends Activity {
         barLp.setMarginEnd(dp(6));
         row.addView(bar, barLp);
 
-        final TextView posLabel = label("0%", 11f, INK_SECONDARY);
+        final TextView posLabel = label(Math.round(initialProgress / 10f) + "%", 11f, INK_SECONDARY);
         posLabel.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         posLabel.setSingleLine(true);
         row.addView(posLabel, new LinearLayout.LayoutParams(-2, -2));
@@ -1953,6 +1961,7 @@ public final class MainActivity extends Activity {
             @Override
             public void onStopTrackingTouch(SeekBar seekBar) {
                 isScrubbing[0] = false;
+                scrollStore.put(itemId, seekBar.getProgress());
                 android.view.ViewParent p = seekBar.getParent();
                 if (p != null) p.requestDisallowInterceptTouchEvent(false);
             }
@@ -1960,6 +1969,7 @@ public final class MainActivity extends Activity {
             @Override
             public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
                 if (fromUser) {
+                    scrollStore.put(itemId, progress);
                     android.text.Layout layout = targetView.getLayout();
                     if (layout != null) {
                         int visibleH = Math.max(1, targetView.getHeight() - targetView.getTotalPaddingTop() - targetView.getTotalPaddingBottom());
@@ -1982,6 +1992,7 @@ public final class MainActivity extends Activity {
             int maxScroll = Math.max(0, layout.getHeight() - visibleH);
             if (maxScroll > 0) {
                 int progress = Math.max(0, Math.min(1000, Math.round((scrollY * 1000f) / maxScroll)));
+                scrollStore.put(itemId, progress);
                 if (bar.getProgress() != progress) {
                     bar.setProgress(progress);
                 } else {
@@ -1990,7 +2001,19 @@ public final class MainActivity extends Activity {
             }
         });
 
-        targetView.post(refreshLabel);
+        targetView.post(() -> {
+            if (initialProgress > 0) {
+                android.text.Layout layout = targetView.getLayout();
+                if (layout != null) {
+                    int visibleH = Math.max(1, targetView.getHeight() - targetView.getTotalPaddingTop() - targetView.getTotalPaddingBottom());
+                    int maxScroll = Math.max(0, layout.getHeight() - visibleH);
+                    if (maxScroll > 0) {
+                        targetView.scrollTo(0, Math.round((initialProgress / 1000f) * maxScroll));
+                    }
+                }
+            }
+            refreshLabel.run();
+        });
         return row;
     }
 
@@ -2356,6 +2379,19 @@ public final class MainActivity extends Activity {
             }
         }
 
+        long notesDigest = 17L;
+        for (LocalTodoStore.TranscriptNote n : notes) {
+            notesDigest = notesDigest * 31L + n.id;
+            notesDigest = notesDigest * 31L + (n.title == null ? 0 : n.title.hashCode());
+            notesDigest = notesDigest * 31L + (n.summary == null ? 0 : n.summary.length());
+            notesDigest = notesDigest * 31L + n.keyPoints.size();
+            notesDigest = notesDigest * 31L + (expandedNoteIds.contains(n.id) ? 7L : 3L);
+        }
+        if (notesDigest == lastRenderedNotesDigest && notesCardsContainer.getChildCount() > 0) {
+            return;
+        }
+        lastRenderedNotesDigest = notesDigest;
+
         notesCardsContainer.removeAllViews();
         if (notes.isEmpty()) {
             TextView empty = label("暂无整理纪要。\n在「实时转写」录制完成后，点击「整理纪要」即可生成带时间与详尽关键点的独立纪要。", 13.5f, INK_MUTED);
@@ -2484,7 +2520,7 @@ public final class MainActivity extends Activity {
             enableNestedScroll(bodyView);
 
             if (countNonEmptyLines(fullBody) >= 2) {
-                add(card, buildTextScrubBar(bodyView), -2, 8);
+                add(card, buildTextScrubBar(bodyView, noteScrollProgress, note.id), -2, 8);
             }
             add(card, bodyView, -2, 6);
         }
