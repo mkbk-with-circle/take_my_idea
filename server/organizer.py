@@ -177,7 +177,7 @@ def siliconflow(key, base_url, model):
             {"Authorization": "Bearer " + key, "Content-Type": "application/json"},
         )
         try:
-            with client.open(request, timeout=45) as response:
+            with client.open(request, timeout=180) as response:
                 message = json.loads(response.read(1024 * 1024))["choices"][0]["message"]["content"]
             return validate_items(message, candidates)
         except urllib.error.HTTPError as exc:
@@ -213,14 +213,14 @@ def siliconflow_note(key, base_url, model):
             "model": model,
             "messages": [{"role": "system", "content": NOTE_PROMPT},
                          {"role": "user", "content": json.dumps(record, ensure_ascii=False)}],
-            "temperature": 0.1, "enable_thinking": False, "max_tokens": 5000,
+            "temperature": 0.1, "enable_thinking": False, "max_tokens": 8192,
         }
         request = urllib.request.Request(
             base_url + "/chat/completions", json.dumps(payload, ensure_ascii=False).encode(),
             {"Authorization": "Bearer " + key, "Content-Type": "application/json"},
         )
         try:
-            with client.open(request, timeout=55) as response:
+            with client.open(request, timeout=300) as response:
                 message = json.loads(response.read(1024 * 1024))["choices"][0]["message"]["content"]
             return validate_note(message, fallback_tr)
         except urllib.error.HTTPError as exc:
