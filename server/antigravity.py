@@ -376,9 +376,10 @@ class RemoteWorker(Worker):
                         claim = self.store.claim_by_id(cid)
                         if claim is not None:
                             self._run_fallback_claim(claim)
-                    # 2. If remote worker is offline and queued items waited longer than fallback_after, use fallback.
-                    if self.fallback_after > 0 and not self.worker_online(now):
-                        stale_claim = self.store.claim_stale_queued(now, self.fallback_after)
+                    # 2. If queued items waited longer than fallback_after (e.g. worker offline, blocked, or daily cap reached), use fallback.
+                    if self.fallback_after > 0:
+                        wait_after = self.fallback_after if not self.worker_online(now) else max(self.fallback_after, 60)
+                        stale_claim = self.store.claim_stale_queued(now, wait_after)
                         if stale_claim is not None:
                             self._run_fallback_claim(stale_claim)
                             continue
