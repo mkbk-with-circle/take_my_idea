@@ -431,7 +431,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(202, store.capture_status(row["id"]))
         if path == "/api/captures" and method == "GET":
             return self.respond(200, store.outstanding())
-        capture = re.fullmatch(r"/api/captures/([1-9][0-9]{0,17})(/retry|/organize)?", path)
+        capture = re.fullmatch(r"/api/captures/([1-9][0-9]{0,17})(/retry|/organize|/delete)?", path)
         if capture:
             capture_id = int(capture[1])
             status = store.capture_status(capture_id)
@@ -449,6 +449,10 @@ class Handler(BaseHTTPRequestHandler):
                     raise APIError(409, "只有整理失败的录入可以重试。")
                 self.server.worker.wake.set()
                 return self.respond(202, store.capture_status(capture_id))
+            if (method == "POST" and capture[2] == "/delete") or (method == "DELETE" and not capture[2]):
+                if not store.delete_capture(capture_id):
+                    raise APIError(409, "只有整理失败的录入可以删除。")
+                return self.respond(200, {"ok": True, "id": capture_id})
         if path == "/api/items" and method == "GET":
             filters, before = list_filters(url.query)
             rows = store.items(filters, before)

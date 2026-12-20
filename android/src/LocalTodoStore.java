@@ -424,6 +424,14 @@ final class LocalTodoStore extends SQLiteOpenHelper {
         getWritableDatabase().delete("transcript_notes", "id=?", new String[]{String.valueOf(noteId)});
     }
 
+    synchronized void deletePendingNote(long captureId) {
+        getWritableDatabase().delete("pending_notes", "id=?", new String[]{String.valueOf(captureId)});
+    }
+
+    synchronized void deletePendingCapture(long captureId) {
+        getWritableDatabase().delete("pending_captures", "id=?", new String[]{String.valueOf(captureId)});
+    }
+
     synchronized List<TranscriptNote> listNotes() {
         List<TranscriptNote> result = new ArrayList<>();
         SQLiteDatabase db = getReadableDatabase();

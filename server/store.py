@@ -493,6 +493,18 @@ class Store:
                 (int(priority), capture_id),
             ).rowcount > 0
 
+    def delete_capture(self, capture_id):
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT state FROM captures WHERE id=?", (capture_id,)).fetchone()
+            if not row or row["state"] != "failed":
+                return False
+            if (db.execute("SELECT 1 FROM items WHERE capture_id=?", (capture_id,)).fetchone()
+                    or db.execute("SELECT 1 FROM item_mentions WHERE capture_id=?", (capture_id,)).fetchone()
+                    or db.execute("SELECT 1 FROM transcript_notes WHERE capture_id=?", (capture_id,)).fetchone()):
+                return False
+            return db.execute("DELETE FROM captures WHERE id=? AND state='failed'", (capture_id,)).rowcount > 0
+
     def probe(self):
         with self.connection() as db:
             db.execute("SELECT id FROM captures LIMIT 1").fetchone()

@@ -849,11 +849,20 @@ public final class MainActivity extends Activity {
         add(card, body, -2, 5);
 
         if ("failed".equals(cap.state)) {
+            LinearLayout actRow = new LinearLayout(this);
+            actRow.setGravity(Gravity.CENTER_VERTICAL);
             Button retry = pillButton("重试整理", true);
             retry.setOnClickListener(v -> retryCapture(cap.id, retry));
+            Button del = pillButton("删除", false);
+            del.setTextColor(DANGER_INK);
+            del.setOnClickListener(v -> confirmDeleteFailedCapture(cap.id, false));
+            actRow.addView(retry, new LinearLayout.LayoutParams(-2, -2));
+            LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(-2, -2);
+            dlp.setMarginStart(dp(8));
+            actRow.addView(del, dlp);
             LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(-2, -2);
             rp.topMargin = dp(10);
-            card.addView(retry, rp);
+            card.addView(actRow, rp);
         }
         return card;
     }
@@ -2370,9 +2379,18 @@ public final class MainActivity extends Activity {
                 metaRow.addView(label(statusStr, 11.5f, "failed".equals(cap.state) ? DANGER_INK : WARN_INK),
                         new LinearLayout.LayoutParams(0, -2, 1));
                 if ("failed".equals(cap.state)) {
+                    LinearLayout btns = new LinearLayout(this);
+                    btns.setGravity(Gravity.CENTER_VERTICAL);
                     Button retry = pillButton("重试", false);
                     retry.setOnClickListener(v -> retryPendingNote(cap.id));
-                    metaRow.addView(retry, new LinearLayout.LayoutParams(-2, -2));
+                    Button del = pillButton("删除", false);
+                    del.setTextColor(DANGER_INK);
+                    del.setOnClickListener(v -> confirmDeleteFailedCapture(cap.id, true));
+                    btns.addView(retry, new LinearLayout.LayoutParams(-2, -2));
+                    LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(-2, -2);
+                    dlp.setMarginStart(dp(6));
+                    btns.addView(del, dlp);
+                    metaRow.addView(btns, new LinearLayout.LayoutParams(-2, -2));
                 }
                 add(row, metaRow, -2, 4);
                 pendingNotesContainer.addView(row);
@@ -2536,6 +2554,39 @@ public final class MainActivity extends Activity {
             } catch (Exception ignored) {
             }
         });
+    }
+
+    private void confirmDeleteFailedCapture(long captureId, boolean isNote) {
+        new AlertDialog.Builder(this)
+                .setTitle("删除这条失败记录？")
+                .setMessage("删除后将放弃云端整理，且不会影响手机本地已保存的原始听写文字。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("删除", (d, w) -> network.execute(() -> {
+                    try {
+                        Api.post(endpointOrigin(), "/api/captures/" + captureId + "/delete", endpointToken(), new JSONObject());
+                        if (isNote) localStore.deletePendingNote(captureId);
+                        else localStore.deletePendingCapture(captureId);
+                        main.post(() -> {
+                            if (isDestroyed()) return;
+                            Toast.makeText(this, "已删除该失败记录", Toast.LENGTH_SHORT).show();
+                            if (isNote) {
+                                lastRenderedNotesDigest = -1L;
+                                renderNotesList();
+                                syncNotes(true);
+                            } else {
+                                renderLocalTodoList();
+                                syncLatest(true);
+                            }
+                        });
+                    } catch (Exception e) {
+                        main.post(() -> {
+                            if (!isDestroyed()) {
+                                Toast.makeText(this, "删除失败，请检查网络后重试", Toast.LENGTH_SHORT).show();
+                            }
+                        });
+                    }
+                }))
+                .show();
     }
 
     private void copyNoteToClipboard(LocalTodoStore.TranscriptNote note) {
