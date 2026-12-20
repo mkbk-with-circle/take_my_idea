@@ -117,24 +117,31 @@ def validate_note(content, fallback_time_range=""):
     else:
         content = content.strip()
         if content.startswith("```") and content.endswith("```"):
-            content = content.split("\n", 1)[1].rsplit("```", 1)[0]
-        data = json.loads(content)
+            content = content.split("\n", 1)[1].rsplit("```", 1)[0].strip()
+        try:
+            data = json.loads(content)
+        except ValueError:
+            start = content.find("{")
+            end = content.rfind("}")
+            if start < 0 or end <= start:
+                raise
+            data = json.loads(content[start:end + 1])
     if not isinstance(data, dict):
         raise ValueError("note")
     time_range = str(data.get("time_range") or fallback_time_range or "").strip()
     title = str(data.get("title") or "").strip()
     summary = str(data.get("summary") or "").strip()
     raw_points = data.get("key_points")
-    if not title or len(title) > 120 or len(summary) > 3000 or len(time_range) > 120:
+    if not title or len(title) > 200 or len(summary) > 12000 or len(time_range) > 200:
         raise ValueError("fields")
-    if not isinstance(raw_points, list) or not 1 <= len(raw_points) <= 30:
+    if not isinstance(raw_points, list) or not 1 <= len(raw_points) <= 120:
         raise ValueError("key_points")
     points = []
     for item in raw_points:
         if not isinstance(item, str):
             raise ValueError("point")
         text = item.strip()
-        if not 1 <= len(text) <= 800 or "\x00" in text:
+        if not 1 <= len(text) <= 4000 or "\x00" in text:
             raise ValueError("point")
         text.encode("utf-8")
         points.append(text)
@@ -174,7 +181,7 @@ def siliconflow(key, base_url, model):
         }
         request = urllib.request.Request(
             base_url + "/chat/completions", json.dumps(payload, ensure_ascii=False).encode(),
-            {"Authorization": "Bearer " + key, "Content-Type": "application/json"},
+            {"Authorization": "Bearer " + key, "Content-Type": "application/json", "User-Agent": "ThoughtTodo/2.13"},
         )
         try:
             with client.open(request, timeout=180) as response:
@@ -217,7 +224,7 @@ def siliconflow_note(key, base_url, model):
         }
         request = urllib.request.Request(
             base_url + "/chat/completions", json.dumps(payload, ensure_ascii=False).encode(),
-            {"Authorization": "Bearer " + key, "Content-Type": "application/json"},
+            {"Authorization": "Bearer " + key, "Content-Type": "application/json", "User-Agent": "ThoughtTodo/2.13"},
         )
         try:
             with client.open(request, timeout=300) as response:
