@@ -220,7 +220,7 @@ def siliconflow_note(key, base_url, model):
             "model": model,
             "messages": [{"role": "system", "content": NOTE_PROMPT},
                          {"role": "user", "content": json.dumps(record, ensure_ascii=False)}],
-            "temperature": 0.1, "enable_thinking": False, "max_tokens": 8192,
+            "temperature": 0.1, "enable_thinking": False, "max_tokens": 32768,
         }
         request = urllib.request.Request(
             base_url + "/chat/completions", json.dumps(payload, ensure_ascii=False).encode(),

@@ -2441,14 +2441,20 @@ public final class MainActivity extends Activity {
         top.setGravity(Gravity.CENTER_VERTICAL);
         String timeStr = (note.timeRange != null && !note.timeRange.isEmpty())
                 ? note.timeRange : formatBeijingFull(note.createdAt);
-        TextView timePill = label(timeStr, 11.5f, TAG_I_INK);
+        // Shorten cross-midnight same-year ranges (e.g. "2026-12-21 23:42–2026-12-22 00:16" -> "12-21 23:42–12-22 00:16")
+        if (timeStr.matches("[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}[–-][0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}")) {
+            timeStr = timeStr.replaceAll("([0-9]{4})-([0-9]{2}-[0-9]{2})", "$2");
+        }
+        FrameLayout pillWrap = new FrameLayout(this);
+        TextView timePill = label(timeStr, 11f, TAG_I_INK);
         timePill.setBackground(surface(TAG_I_BG, 10, 0));
-        timePill.setPadding(dp(9), dp(3), dp(9), dp(3));
+        timePill.setPadding(dp(8), dp(3), dp(8), dp(3));
         timePill.setSingleLine(true);
-        top.addView(timePill, new LinearLayout.LayoutParams(-2, -2));
-
-        View sp = new View(this);
-        top.addView(sp, new LinearLayout.LayoutParams(0, 1, 1));
+        timePill.setEllipsize(TextUtils.TruncateAt.END);
+        pillWrap.addView(timePill, new FrameLayout.LayoutParams(-2, -2, Gravity.START | Gravity.CENTER_VERTICAL));
+        LinearLayout.LayoutParams pillWrapLp = new LinearLayout.LayoutParams(0, -2, 1);
+        pillWrapLp.setMarginEnd(dp(8));
+        top.addView(pillWrap, pillWrapLp);
 
         TextView kpCount = label(note.keyPoints.size() + " 条要点", 11.5f, INK_MUTED);
         kpCount.setSingleLine(true);
@@ -2457,7 +2463,7 @@ public final class MainActivity extends Activity {
         TextView chevron = label(expanded ? "收起 ▴" : "展开 ▾", 11.5f, INK_MUTED);
         chevron.setSingleLine(true);
         LinearLayout.LayoutParams chevLp = new LinearLayout.LayoutParams(-2, -2);
-        chevLp.setMarginStart(dp(8));
+        chevLp.setMarginStart(dp(6));
         top.addView(chevron, chevLp);
         headerWrap.addView(top);
 
