@@ -1702,14 +1702,24 @@ public final class MainActivity extends Activity {
         titleLp.setMarginEnd(dp(6));
         topRow.addView(titleView, titleLp);
 
-        TextView chevron = label(expanded ? "收起 ▴" : "展开 ▾", 11.5f, INK_MUTED);
-        topRow.addView(chevron, new LinearLayout.LayoutParams(-2, -2));
-        headerWrap.addView(topRow);
-
-        String displayContent = unsavedSessionDrafts.containsKey(s.id)
+        final String displayContent = unsavedSessionDrafts.containsKey(s.id)
                 ? unsavedSessionDrafts.get(s.id) : s.content;
         int lineCount = countNonEmptyLines(displayContent);
         int charCount = displayContent == null ? 0 : displayContent.length();
+
+        Button quickCopyTop = pillButton("复制", false);
+        quickCopyTop.setMinHeight(dp(24));
+        quickCopyTop.setMinimumHeight(dp(24));
+        quickCopyTop.setTextSize(11f);
+        quickCopyTop.setPadding(dp(8), dp(2), dp(8), dp(2));
+        quickCopyTop.setOnClickListener(v -> copyBodyTextToClipboard("听写正文", displayContent));
+        LinearLayout.LayoutParams qcLp = new LinearLayout.LayoutParams(-2, -2);
+        qcLp.setMarginEnd(dp(6));
+        topRow.addView(quickCopyTop, qcLp);
+
+        TextView chevron = label(expanded ? "收起 ▴" : "展开 ▾", 11.5f, INK_MUTED);
+        topRow.addView(chevron, new LinearLayout.LayoutParams(-2, -2));
+        headerWrap.addView(topRow);
 
         if (!expanded) {
             LinearLayout previewRow = new LinearLayout(this);
@@ -2478,15 +2488,25 @@ public final class MainActivity extends Activity {
         add(headerWrap, titleView, -2, 8);
 
         if (!expanded) {
+            LinearLayout previewRow = new LinearLayout(this);
+            previewRow.setGravity(Gravity.CENTER_VERTICAL);
             String preview = (note.summary != null && !note.summary.isEmpty())
                     ? note.summary
                     : (!note.keyPoints.isEmpty() ? note.keyPoints.get(0) : "");
-            if (!preview.isEmpty()) {
-                TextView prevView = label(preview.replace('\n', ' '), 12.5f, INK_SECONDARY);
-                prevView.setSingleLine(true);
-                prevView.setEllipsize(TextUtils.TruncateAt.END);
-                add(headerWrap, prevView, -2, 5);
-            }
+            TextView prevView = label(preview.isEmpty() ? "" : preview.replace('\n', ' '), 12.5f, INK_SECONDARY);
+            prevView.setSingleLine(true);
+            prevView.setEllipsize(TextUtils.TruncateAt.END);
+            previewRow.addView(prevView, new LinearLayout.LayoutParams(0, -2, 1));
+            Button quickCopyNote = pillButton("复制", false);
+            quickCopyNote.setMinHeight(dp(25));
+            quickCopyNote.setMinimumHeight(dp(25));
+            quickCopyNote.setTextSize(11f);
+            quickCopyNote.setPadding(dp(9), dp(2), dp(9), dp(2));
+            quickCopyNote.setOnClickListener(v -> copyNoteToClipboard(note));
+            LinearLayout.LayoutParams qcnLp = new LinearLayout.LayoutParams(-2, -2);
+            qcnLp.setMarginStart(dp(8));
+            previewRow.addView(quickCopyNote, qcnLp);
+            add(headerWrap, previewRow, -2, 6);
         }
 
         headerWrap.setOnClickListener(v -> {
@@ -2595,16 +2615,25 @@ public final class MainActivity extends Activity {
                 .show();
     }
 
+    private void copyBodyTextToClipboard(String labelName, String text) {
+        String clean = text == null ? "" : text.trim();
+        if (clean.isEmpty()) {
+            Toast.makeText(this, "当前没有可复制的正文内容", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        android.content.ClipboardManager cm = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        if (cm != null) {
+            cm.setPrimaryClip(android.content.ClipData.newPlainText(labelName, clean));
+            Toast.makeText(this, "已复制正文（" + clean.length() + " 字）", Toast.LENGTH_SHORT).show();
+        }
+    }
+
     private void copyNoteToClipboard(LocalTodoStore.TranscriptNote note) {
         StringBuilder sb = new StringBuilder();
         sb.append(note.title).append("\n时间：").append(note.timeRange).append("\n\n");
         if (!note.summary.isEmpty()) sb.append(note.summary).append("\n\n");
         for (String kp : note.keyPoints) sb.append("- ").append(kp).append("\n");
-        android.content.ClipboardManager cm = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
-        if (cm != null) {
-            cm.setPrimaryClip(android.content.ClipData.newPlainText("听写纪要", sb.toString()));
-            if (notesMetaView != null) notesMetaView.setText("已复制到剪贴板");
-        }
+        copyBodyTextToClipboard("听写纪要", sb.toString());
     }
 
     private void openNoteSourceDialog(LocalTodoStore.TranscriptNote note) {

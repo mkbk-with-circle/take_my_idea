@@ -15,9 +15,16 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
 import java.util.Date;
+import java.util.List;
 import java.util.Locale;
 import java.util.TimeZone;
+import java.util.TreeMap;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Streaming offline audio file decoder (MP3 / M4A / AAC / AMR / OGG / OPUS / WAV / FLAC)
@@ -52,6 +59,30 @@ final class AudioFileTranscriber {
         return transcribeToAmbientDetailed(context, uri, sourceLabel, fileLastModifiedMs, listener).segmentsCount;
     }
 
+    private static final class SpeechTask {
+        final int seq;
+        final long segWallMs;
+        final float[] samples;
+
+        SpeechTask(int seq, long segWallMs, float[] samples) {
+            this.seq = seq;
+            this.segWallMs = segWallMs;
+            this.samples = samples;
+        }
+    }
+
+    private static final SpeechTask POISON = new SpeechTask(-1, 0L, new float[0]);
+
+    private static final class DecodedItem {
+        final long segWallMs;
+        final String text;
+
+        DecodedItem(long segWallMs, String text) {
+            this.segWallMs = segWallMs;
+            this.text = text;
+        }
+    }
+
     static Result transcribeToAmbientDetailed(Context context, Uri uri, String sourceLabel,
                                               long fileLastModifiedMs, ProgressListener listener) throws IOException {
         ParcelFileDescriptor pfd = context.getContentResolver().openFileDescriptor(uri, "r");
@@ -60,7 +91,8 @@ final class AudioFileTranscriber {
         MediaExtractor extractor = new MediaExtractor();
         MediaCodec codec = null;
         Vad vad = null;
-        OfflineRecognizer recognizer = null;
+        List<OfflineRecognizer> recognizers = new ArrayList<>();
+        List<Thread> workers = new ArrayList<>();
         try {
             extractor.setDataSource(pfd.getFileDescriptor());
             int trackIndex = -1;
@@ -92,7 +124,54 @@ final class AudioFileTranscriber {
             long startWallMs = durationUs > 0 ? Math.max(0, endWallMs - durationUs / 1000L) : endWallMs;
 
             vad = LocalSpeech.detector(context.getAssets());
-            recognizer = LocalSpeech.recognizer(context.getAssets());
+
+            // Parallel ASR pool: overlap MediaCodec + VAD with multi-worker SenseVoice decoding
+            int cores = Runtime.getRuntime().availableProcessors();
+            int desiredWorkers = cores >= 6 ? 2 : 1;
+            int threadsPerWorker = desiredWorkers == 2 ? Math.max(2, Math.min(3, cores / 2)) : Math.max(2, Math.min(4, cores));
+            recognizers.add(LocalSpeech.recognizer(context.getAssets(), threadsPerWorker));
+            if (desiredWorkers == 2) {
+                try {
+                    recognizers.add(LocalSpeech.recognizer(context.getAssets(), threadsPerWorker));
+                } catch (Throwable oomOrErr) {
+                    // Gracefully fall back to single recognizer with more threads if memory is tight
+                    try { recognizers.get(0).release(); } catch (Exception ignored) {}
+                    recognizers.clear();
+                    recognizers.add(LocalSpeech.recognizer(context.getAssets(), Math.max(2, Math.min(4, cores))));
+                }
+            }
+
+            final int workerCount = recognizers.size();
+            final BlockingQueue<SpeechTask> queue = new ArrayBlockingQueue<>(Math.max(16, workerCount * 16));
+            final TreeMap<Integer, DecodedItem> orderedResults = new TreeMap<>();
+            final AtomicInteger decodedCount = new AtomicInteger(0);
+            final AtomicReference<Throwable> workerError = new AtomicReference<>(null);
+            final Object resultLock = new Object();
+
+            for (int w = 0; w < workerCount; w++) {
+                final OfflineRecognizer rec = recognizers.get(w);
+                Thread t = new Thread(() -> {
+                    try {
+                        for (;;) {
+                            SpeechTask task = queue.take();
+                            if (task == POISON) return;
+                            String text = LocalSpeech.decode(rec, task.samples);
+                            if (!text.isEmpty()) {
+                                synchronized (resultLock) {
+                                    orderedResults.put(task.seq, new DecodedItem(task.segWallMs, text.trim()));
+                                }
+                                decodedCount.incrementAndGet();
+                            }
+                        }
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                    } catch (Throwable err) {
+                        workerError.compareAndSet(null, err);
+                    }
+                }, "offline-asr-worker-" + w);
+                t.start();
+                workers.add(t);
+            }
 
             codec = MediaCodec.createDecoderByType(mime);
             codec.configure(inputFormat, null, null, 0);
@@ -101,14 +180,13 @@ final class AudioFileTranscriber {
             String durLabel = durationUs > 0 ? formatDuration(durationUs / 1_000_000L) : "";
             String header = "── " + sourceLabel + (durLabel.isEmpty() ? "" : "（" + durLabel + "）") + " ──";
             VoiceFiles.appendAmbientLineAt(context, startWallMs, header);
-            StringBuilder collected = new StringBuilder();
             String timeRange = formatTimeRange(startWallMs, endWallMs);
 
             Resampler resampler = new Resampler(srcRate, LocalSpeech.SAMPLE_RATE);
             float[] vadFrame = new float[LocalSpeech.FRAME_SAMPLES];
             int vadFilled = 0;
             long total16kSamples = 0L;
-            int writtenSegments = 0;
+            int nextSeq = 0;
             int lastReportedPct = -1;
 
             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
@@ -116,6 +194,10 @@ final class AudioFileTranscriber {
             boolean outputDone = false;
 
             while (!outputDone) {
+                Throwable err = workerError.get();
+                if (err != null) {
+                    throw new IOException("并行转写失败：" + err.getMessage(), err);
+                }
                 if (!inputDone) {
                     int inIdx = codec.dequeueInputBuffer(10_000);
                     if (inIdx >= 0) {
@@ -170,15 +252,15 @@ final class AudioFileTranscriber {
                             if (vadFilled == LocalSpeech.FRAME_SAMPLES) {
                                 vad.acceptWaveform(vadFrame);
                                 vadFilled = 0;
-                                writtenSegments += drainVadSegments(context, vad, recognizer, startWallMs, total16kSamples, collected);
+                                nextSeq = enqueueVadSegments(vad, queue, startWallMs, total16kSamples, nextSeq);
                             }
                         }
 
                         if (listener != null && durationUs > 0) {
-                            int pct = (int) Math.min(99, (info.presentationTimeUs * 100L) / durationUs);
+                            int pct = (int) Math.min(95, (info.presentationTimeUs * 95L) / durationUs);
                             if (pct >= lastReportedPct + 5) {
                                 lastReportedPct = pct;
-                                listener.onProgress(pct, writtenSegments);
+                                listener.onProgress(pct, decodedCount.get());
                             }
                         }
                     }
@@ -194,7 +276,40 @@ final class AudioFileTranscriber {
                 vad.acceptWaveform(vadFrame);
             }
             vad.flush();
-            writtenSegments += drainVadSegments(context, vad, recognizer, startWallMs, total16kSamples, collected);
+            nextSeq = enqueueVadSegments(vad, queue, startWallMs, total16kSamples, nextSeq);
+
+            // Signal workers to finish remaining queued segments
+            for (int w = 0; w < workers.size(); w++) {
+                try {
+                    queue.put(POISON);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+            for (Thread t : workers) {
+                try {
+                    t.join();
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+            Throwable err = workerError.get();
+            if (err != null) {
+                throw new IOException("并行转写失败：" + err.getMessage(), err);
+            }
+
+            SimpleDateFormat timeFmt = new SimpleDateFormat("HH:mm:ss", Locale.ROOT);
+            timeFmt.setTimeZone(BEIJING);
+            StringBuilder collected = new StringBuilder();
+            int writtenSegments = 0;
+            for (DecodedItem item : orderedResults.values()) {
+                VoiceFiles.appendAmbientLineAt(context, item.segWallMs, item.text);
+                collected.append("[").append(timeFmt.format(new Date(item.segWallMs))).append("] ")
+                        .append(item.text).append("\n");
+                writtenSegments++;
+            }
 
             if (writtenSegments == 0) {
                 VoiceFiles.appendAmbientLineAt(context, endWallMs, "（该段通话录音未识别出有效人声）");
@@ -202,40 +317,39 @@ final class AudioFileTranscriber {
             if (listener != null) listener.onProgress(100, writtenSegments);
             return new Result(writtenSegments, VoiceFiles.dayKeyFor(startWallMs), timeRange, collected.toString().trim());
         } finally {
+            for (Thread t : workers) {
+                if (t.isAlive()) t.interrupt();
+            }
             if (codec != null) {
                 try { codec.stop(); } catch (Exception ignored) {}
                 try { codec.release(); } catch (Exception ignored) {}
             }
             try { extractor.release(); } catch (Exception ignored) {}
             if (vad != null) vad.release();
-            if (recognizer != null) recognizer.release();
+            for (OfflineRecognizer rec : recognizers) {
+                try { rec.release(); } catch (Exception ignored) {}
+            }
             try { pfd.close(); } catch (IOException ignored) {}
         }
     }
 
-    private static int drainVadSegments(Context context, Vad vad, OfflineRecognizer recognizer,
-                                        long startWallMs, long current16kSamples, StringBuilder collected) throws IOException {
-        int count = 0;
-        SimpleDateFormat timeFmt = new SimpleDateFormat("HH:mm:ss", Locale.ROOT);
-        timeFmt.setTimeZone(BEIJING);
+    private static int enqueueVadSegments(Vad vad, BlockingQueue<SpeechTask> queue,
+                                          long startWallMs, long current16kSamples, int nextSeq) throws IOException {
         while (!vad.empty()) {
             float[] samples = vad.front().getSamples();
             vad.pop();
             if (samples != null && samples.length > 0) {
-                String text = LocalSpeech.decode(recognizer, samples);
-                if (!text.isEmpty()) {
-                    long segStartSamples = Math.max(0L, current16kSamples - samples.length);
-                    long segWallMs = startWallMs + (segStartSamples * 1000L) / LocalSpeech.SAMPLE_RATE;
-                    VoiceFiles.appendAmbientLineAt(context, segWallMs, text);
-                    if (collected != null) {
-                        collected.append("[").append(timeFmt.format(new Date(segWallMs))).append("] ")
-                                .append(text.trim()).append("\n");
-                    }
-                    count++;
+                long segStartSamples = Math.max(0L, current16kSamples - samples.length);
+                long segWallMs = startWallMs + (segStartSamples * 1000L) / LocalSpeech.SAMPLE_RATE;
+                try {
+                    queue.put(new SpeechTask(nextSeq++, segWallMs, samples));
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("转写任务被中断", ie);
                 }
             }
         }
-        return count;
+        return nextSeq;
     }
 
     private static String formatTimeRange(long startMs, long endMs) {

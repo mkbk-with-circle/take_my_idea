@@ -31,6 +31,12 @@ final class LocalSpeech {
     }
 
     static OfflineRecognizer recognizer(AssetManager assets) {
+        int cores = Runtime.getRuntime().availableProcessors();
+        int threads = Math.max(2, Math.min(4, cores / 2));
+        return recognizer(assets, threads);
+    }
+
+    static OfflineRecognizer recognizer(AssetManager assets, int numThreads) {
         OfflineSenseVoiceModelConfig senseVoice = new OfflineSenseVoiceModelConfig();
         senseVoice.setModel("sensevoice.int8.onnx");
         senseVoice.setLanguage("auto");
@@ -38,7 +44,7 @@ final class LocalSpeech {
         OfflineModelConfig model = new OfflineModelConfig();
         model.setSenseVoice(senseVoice);
         model.setTokens("sensevoice-tokens.txt");
-        model.setNumThreads(2);
+        model.setNumThreads(Math.max(1, numThreads));
         OfflineRecognizerConfig config = new OfflineRecognizerConfig();
         config.setModelConfig(model);
         return new OfflineRecognizer(assets, config);
