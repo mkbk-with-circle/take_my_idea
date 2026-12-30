@@ -126,18 +126,17 @@ final class AudioFileTranscriber {
             vad = LocalSpeech.detector(context.getAssets());
 
             // Parallel ASR pool: overlap MediaCodec + VAD with multi-worker SenseVoice decoding
+            // Prefer multiple small-thread workers (e.g. 3x2 on 8-core) over 1x8 to avoid big.LITTLE barrier stalls.
             int cores = Runtime.getRuntime().availableProcessors();
-            int desiredWorkers = cores >= 6 ? 2 : 1;
-            int threadsPerWorker = desiredWorkers == 2 ? Math.max(2, Math.min(3, cores / 2)) : Math.max(2, Math.min(4, cores));
+            int desiredWorkers = cores >= 8 ? 3 : (cores >= 6 ? 2 : 1);
+            int threadsPerWorker = desiredWorkers >= 2 ? 2 : Math.max(2, Math.min(4, cores));
             recognizers.add(LocalSpeech.recognizer(context.getAssets(), threadsPerWorker));
-            if (desiredWorkers == 2) {
+            for (int w = 1; w < desiredWorkers; w++) {
                 try {
                     recognizers.add(LocalSpeech.recognizer(context.getAssets(), threadsPerWorker));
                 } catch (Throwable oomOrErr) {
-                    // Gracefully fall back to single recognizer with more threads if memory is tight
-                    try { recognizers.get(0).release(); } catch (Exception ignored) {}
-                    recognizers.clear();
-                    recognizers.add(LocalSpeech.recognizer(context.getAssets(), Math.max(2, Math.min(4, cores))));
+                    // Keep whatever workers succeeded (graceful degradation under memory pressure)
+                    break;
                 }
             }
 
